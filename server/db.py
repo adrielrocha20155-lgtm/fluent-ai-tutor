@@ -4,22 +4,106 @@ import sqlite3
 from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterator, List
+from typing import Any, Dict, Iterator, List, Optional
 
 DB_PATH = os.getenv("LEARNING_DB_PATH", os.path.join("data", "learning.db"))
 
 
-def _get_connection() -> sqlite3.Connection:
+def _database_url() -> str:
+    return os.getenv("DATABASE_URL", "").strip()
+
+
+def _is_postgres() -> bool:
+    url = _database_url().lower()
+    return url.startswith("postgres://") or url.startswith("postgresql://")
+
+
+class _PgCursorWrapper:
+    """Adapter around psycopg cursor providing sqlite3-compatible lastrowid/rowcount."""
+
+    def __init__(self, cur: Any, lastrowid: Optional[int] = None) -> None:
+        self._cur = cur
+        self.lastrowid = lastrowid
+        self.rowcount = getattr(cur, "rowcount", -1)
+
+    def fetchone(self) -> Any:
+        return self._cur.fetchone()
+
+    def fetchall(self) -> List[Any]:
+        return self._cur.fetchall()
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._cur)
+
+
+class _PgConnWrapper:
+    """Adapter around psycopg connection translating '?' placeholders to '%s'."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def execute(self, query: str, params: tuple | list = ()) -> _PgCursorWrapper:
+        sql = query.replace("?", "%s")
+        upper = sql.lstrip().upper()
+        need_id = (
+            upper.startswith("INSERT INTO USERS")
+            or upper.startswith("INSERT INTO LESSON_LOGS")
+            or upper.startswith("INSERT INTO FLASHCARDS")
+        ) and "RETURNING" not in upper
+        if need_id:
+            sql = sql.rstrip().rstrip(";") + " RETURNING id"
+        cur = self._conn.execute(sql, tuple(params) if params else ())
+        lastrowid = None
+        if need_id:
+            row = cur.fetchone()
+            if row:
+                lastrowid = row["id"]
+        return _PgCursorWrapper(cur, lastrowid=lastrowid)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def _get_connection() -> Any:
+    if _is_postgres():
+        import psycopg
+        from psycopg.rows import dict_row
+
+        return psycopg.connect(_database_url(), row_factory=dict_row)
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
 
+_pg_initialized = False
+
+
 @contextmanager
-def _transaction(*, write: bool = False) -> Iterator[sqlite3.Connection]:
+def _transaction(*, write: bool = False) -> Iterator[Any]:
     """Use a consistent snapshot, reserving the writer before read/modify/write."""
-    # sqlite3's context manager commits or rolls back but does not close the file.
+    global _pg_initialized
+    if _is_postgres():
+        if not _pg_initialized:
+            init_db()
+        conn = _get_connection()
+        try:
+            wrapper = _PgConnWrapper(conn)
+            yield wrapper
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return
+
     with closing(_get_connection()) as conn, conn:
         if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
             init_db()
@@ -27,14 +111,145 @@ def _transaction(*, write: bool = False) -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+def _ensure_user_profile(conn: Any, user_id: int) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    if _is_postgres():
+        conn.execute(
+            """
+            INSERT INTO user_profile (id, current_level, estimated_level, estimated_subscore, level_reasoning, native_language, updated_at)
+            VALUES (?, 'A2', 'A2', 25, '', 'Portuguese', ?)
+            ON CONFLICT (id) DO NOTHING
+            """,
+            (user_id, now),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO user_profile (id, current_level, estimated_level, estimated_subscore, level_reasoning, native_language, updated_at)
+            VALUES (?, 'A2', 'A2', 25, '', 'Portuguese', ?)
+            """,
+            (user_id, now),
+        )
+
+
 def init_db() -> None:
-    """Create database tables and migrate missing columns if needed."""
+    """Create database tables and migrate missing columns if needed (SQLite & PostgreSQL)."""
+    global _pg_initialized
+    if _is_postgres():
+        conn = _get_connection()
+        try:
+            w = _PgConnWrapper(conn)
+            w.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id SERIAL PRIMARY KEY,
+                    email TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            w.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_profile (
+                    id INTEGER PRIMARY KEY,
+                    current_level TEXT NOT NULL DEFAULT 'A2',
+                    estimated_level TEXT NOT NULL DEFAULT 'A2',
+                    estimated_subscore INTEGER NOT NULL DEFAULT 25,
+                    level_reasoning TEXT NOT NULL DEFAULT '',
+                    native_language TEXT NOT NULL DEFAULT 'Portuguese',
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            _ensure_user_profile(w, 1)
+            w.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lesson_logs (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    session_id TEXT,
+                    created_at TEXT NOT NULL,
+                    lesson_id TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    topic TEXT DEFAULT '',
+                    grammar_focus TEXT DEFAULT '',
+                    mode TEXT DEFAULT 'preply_tutor',
+                    score INTEGER NOT NULL,
+                    estimated_cefr TEXT DEFAULT '',
+                    cefr_score_0_100 INTEGER DEFAULT 0,
+                    level_reasoning TEXT DEFAULT '',
+                    went_well TEXT NOT NULL,
+                    needs_work TEXT NOT NULL,
+                    weak_areas TEXT NOT NULL,
+                    homework TEXT DEFAULT '',
+                    summary_note TEXT DEFAULT '',
+                    transcript_summary TEXT DEFAULT '',
+                    duration_seconds INTEGER DEFAULT 0,
+                    caf_complexity INTEGER DEFAULT 0,
+                    caf_accuracy INTEGER DEFAULT 0,
+                    caf_fluency INTEGER DEFAULT 0,
+                    pragmatics_note TEXT DEFAULT ''
+                )
+                """
+            )
+            w.execute("ALTER TABLE lesson_logs ADD COLUMN IF NOT EXISTS user_id INTEGER NOT NULL DEFAULT 1")
+            w.execute("ALTER TABLE lesson_logs ADD COLUMN IF NOT EXISTS caf_complexity INTEGER DEFAULT 0")
+            w.execute("ALTER TABLE lesson_logs ADD COLUMN IF NOT EXISTS caf_accuracy INTEGER DEFAULT 0")
+            w.execute("ALTER TABLE lesson_logs ADD COLUMN IF NOT EXISTS caf_fluency INTEGER DEFAULT 0")
+            w.execute("ALTER TABLE lesson_logs ADD COLUMN IF NOT EXISTS pragmatics_note TEXT DEFAULT ''")
+            w.execute("CREATE UNIQUE INDEX IF NOT EXISTS lesson_session ON lesson_logs(session_id)")
+            w.execute("CREATE INDEX IF NOT EXISTS lesson_logs_user ON lesson_logs(user_id)")
+            w.execute(
+                """
+                CREATE TABLE IF NOT EXISTS flashcards (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    source_lesson_id TEXT DEFAULT '',
+                    weak_area TEXT DEFAULT 'general',
+                    category TEXT DEFAULT 'Grammar',
+                    front TEXT NOT NULL,
+                    back_answer TEXT NOT NULL,
+                    back_explanation TEXT DEFAULT '',
+                    repetitions INTEGER NOT NULL DEFAULT 0,
+                    interval_days INTEGER NOT NULL DEFAULT 0,
+                    ease_factor DOUBLE PRECISION NOT NULL DEFAULT 2.5,
+                    next_review_at TEXT NOT NULL,
+                    last_reviewed_at TEXT DEFAULT ''
+                )
+                """
+            )
+            w.execute("ALTER TABLE flashcards ADD COLUMN IF NOT EXISTS user_id INTEGER NOT NULL DEFAULT 1")
+            w.execute("CREATE INDEX IF NOT EXISTS flashcards_due ON flashcards(user_id, next_review_at)")
+            conn.commit()
+            _pg_initialized = True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return
+
     with closing(_get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS user_profile (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
+                id INTEGER PRIMARY KEY,
                 current_level TEXT NOT NULL DEFAULT 'A2',
                 estimated_level TEXT NOT NULL DEFAULT 'A2',
                 estimated_subscore INTEGER NOT NULL DEFAULT 25,
@@ -55,17 +270,13 @@ def init_db() -> None:
         if "level_reasoning" not in profile_cols:
             conn.execute("ALTER TABLE user_profile ADD COLUMN level_reasoning TEXT NOT NULL DEFAULT ''")
 
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO user_profile (id, current_level, estimated_level, estimated_subscore, level_reasoning, native_language, updated_at)
-            VALUES (1, 'A2', 'A2', 25, '', 'Portuguese', ?)
-            """,
-            (datetime.now(timezone.utc).isoformat(),),
-        )
+        _ensure_user_profile(conn, 1)
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS lesson_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL DEFAULT 1,
                 session_id TEXT,
                 created_at TEXT NOT NULL,
                 lesson_id TEXT NOT NULL,
@@ -96,9 +307,12 @@ def init_db() -> None:
             row["name"]
             for row in conn.execute("PRAGMA table_info(lesson_logs)").fetchall()
         }
+        if "user_id" not in existing_cols:
+            conn.execute("ALTER TABLE lesson_logs ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
         if "session_id" not in existing_cols:
             conn.execute("ALTER TABLE lesson_logs ADD COLUMN session_id TEXT")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS lesson_session ON lesson_logs(session_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS lesson_logs_user ON lesson_logs(user_id)")
         if "homework" not in existing_cols:
             conn.execute("ALTER TABLE lesson_logs ADD COLUMN homework TEXT DEFAULT ''")
         if "transcript_summary" not in existing_cols:
@@ -122,6 +336,7 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS flashcards (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 source_lesson_id TEXT DEFAULT '',
                 weak_area TEXT DEFAULT 'general',
@@ -137,13 +352,70 @@ def init_db() -> None:
             )
             """
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS flashcards_due ON flashcards(next_review_at)")
+        fc_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(flashcards)").fetchall()
+        }
+        if "user_id" not in fc_cols:
+            conn.execute("ALTER TABLE flashcards ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
+        conn.execute("CREATE INDEX IF NOT EXISTS flashcards_due ON flashcards(user_id, next_review_at)")
         if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
             conn.execute("PRAGMA user_version = 1")
 
 
+def create_user(email: str, display_name: str, password_hash: str) -> Dict[str, Any]:
+    """Create a new user account and initialize its isolated CEFR profile."""
+    clean_email = email.strip().lower()
+    clean_name = display_name.strip() or clean_email.split("@")[0]
+    created_at = datetime.now(timezone.utc).isoformat()
+    with _transaction(write=True) as conn:
+        existing = conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
+        if existing:
+            raise ValueError("Email already registered")
+        cursor = conn.execute(
+            """
+            INSERT INTO users (email, display_name, password_hash, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (clean_email, clean_name, password_hash, created_at),
+        )
+        user_id = int(cursor.lastrowid)
+        _ensure_user_profile(conn, user_id)
+        return {
+            "id": user_id,
+            "email": clean_email,
+            "display_name": clean_name,
+            "created_at": created_at,
+        }
+
+
+def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
+    clean_email = email.strip().lower()
+    with _transaction() as conn:
+        row = conn.execute("SELECT * FROM users WHERE email = ?", (clean_email,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
+    with _transaction() as conn:
+        row = conn.execute(
+            "SELECT id, email, display_name, created_at FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def count_daily_lessons(user_id: int) -> int:
+    """Count lessons logged today (UTC) for daily quota enforcement."""
+    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    with _transaction() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM lesson_logs WHERE user_id = ? AND created_at >= ?",
+            (user_id, today_start),
+        ).fetchone()
+    return int(row["cnt"]) if row else 0
+
+
 def _normalize_areas(areas: List[str]) -> List[str]:
-    # Count a recurring difficulty at most once per lesson.
     return list(dict.fromkeys(
         "-".join(area.lower().split()) for area in areas if isinstance(area, str) and area.strip()
     ))
@@ -182,6 +454,7 @@ def log_lesson(
     caf_accuracy: int = 0,
     caf_fluency: int = 0,
     pragmatics_note: str = "",
+    user_id: int = 1,
 ) -> Dict[str, Any]:
     """Persist a completed lesson feedback log and update AI-estimated CEFR level."""
     created_at = datetime.now(timezone.utc).isoformat()
@@ -193,25 +466,25 @@ def log_lesson(
     prag_note = (pragmatics_note or "").strip() if isinstance(pragmatics_note, str) else ""
 
     with _transaction(write=True) as conn:
-        # A lost response may cause the browser to submit the same session again.
-        # Legacy callers pass NULL, so repeat practice of a lesson remains possible.
+        _ensure_user_profile(conn, user_id)
         if session_id:
             previous = conn.execute(
-                "SELECT * FROM lesson_logs WHERE session_id = ?", (session_id,)
+                "SELECT * FROM lesson_logs WHERE session_id = ? AND user_id = ?", (session_id, user_id)
             ).fetchone()
             if previous:
                 return {**_row_to_dict(previous), "replayed": True}
         cursor = conn.execute(
             """
             INSERT INTO lesson_logs (
-                created_at, lesson_id, level, title, topic, grammar_focus,
+                user_id, created_at, lesson_id, level, title, topic, grammar_focus,
                 mode, score, estimated_cefr, cefr_score_0_100, level_reasoning,
                 went_well, needs_work, weak_areas,
                 homework, summary_note, transcript_summary, duration_seconds, session_id,
                 caf_complexity, caf_accuracy, caf_fluency, pragmatics_note
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                user_id,
                 created_at,
                 lesson_id,
                 level,
@@ -242,9 +515,9 @@ def log_lesson(
                 """
                 UPDATE user_profile
                 SET estimated_level = ?, estimated_subscore = ?, level_reasoning = ?, updated_at = ?
-                WHERE id = 1
+                WHERE id = ?
                 """,
-                (estimated_cefr, int(cefr_score_0_100 or 0), level_reasoning, created_at),
+                (estimated_cefr, int(cefr_score_0_100 or 0), level_reasoning, created_at, user_id),
             )
         saved = conn.execute("SELECT * FROM lesson_logs WHERE id = ?", (cursor.lastrowid,)).fetchone()
         return _row_to_dict(saved)
@@ -261,6 +534,7 @@ def update_lesson_evaluation(
     estimated_cefr: str,
     cefr_score_0_100: int,
     level_reasoning: str,
+    user_id: int = 1,
 ) -> None:
     """Update an existing lesson log with refined AI evaluation."""
     normalized_areas = _normalize_areas(weak_areas)
@@ -272,7 +546,7 @@ def update_lesson_evaluation(
             SET score = ?, went_well = ?, needs_work = ?, weak_areas = ?,
                 homework = ?, summary_note = ?, estimated_cefr = ?,
                 cefr_score_0_100 = ?, level_reasoning = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
             (
                 int(score),
@@ -285,6 +559,7 @@ def update_lesson_evaluation(
                 int(cefr_score_0_100 or 0),
                 level_reasoning,
                 row_id,
+                user_id,
             ),
         )
         if cursor.rowcount and estimated_cefr:
@@ -292,16 +567,15 @@ def update_lesson_evaluation(
                 """
                 UPDATE user_profile
                 SET estimated_level = ?, estimated_subscore = ?, level_reasoning = ?, updated_at = ?
-                WHERE id = 1 AND NOT EXISTS (
-                    SELECT 1 FROM lesson_logs WHERE id > ? AND estimated_cefr <> ''
+                WHERE id = ? AND NOT EXISTS (
+                    SELECT 1 FROM lesson_logs WHERE user_id = ? AND id > ? AND estimated_cefr <> ''
                 )
                 """,
-                (estimated_cefr, int(cefr_score_0_100 or 0), level_reasoning, now, row_id),
+                (estimated_cefr, int(cefr_score_0_100 or 0), level_reasoning, now, user_id, user_id, row_id),
             )
 
 
 def _read_list(value: str) -> list:
-    """Keep the rest of the history readable if a legacy feedback field is malformed."""
     try:
         parsed = json.loads(value or "[]")
     except (ValueError, TypeError):
@@ -309,10 +583,11 @@ def _read_list(value: str) -> list:
     return parsed if isinstance(parsed, list) else []
 
 
-def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+def _row_to_dict(row: Any) -> Dict[str, Any]:
     keys = row.keys()
     return {
         "id": row["id"],
+        "user_id": row["user_id"] if "user_id" in keys else 1,
         "created_at": row["created_at"],
         "lesson_id": row["lesson_id"],
         "level": row["level"],
@@ -338,30 +613,33 @@ def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
-def get_session_report(session_id: str) -> Dict[str, Any] | None:
+def get_session_report(session_id: str, user_id: int = 1) -> Dict[str, Any] | None:
     """Avoid a second AI request when retrying a completed session."""
     with _transaction() as conn:
         row = conn.execute(
-            "SELECT * FROM lesson_logs WHERE session_id = ?", (session_id.strip(),)
+            "SELECT * FROM lesson_logs WHERE session_id = ? AND user_id = ?",
+            (session_id.strip(), user_id),
         ).fetchone()
     return _row_to_dict(row) if row else None
 
 
-def get_lesson_history(limit: int = 50) -> List[Dict[str, Any]]:
+def get_lesson_history(limit: int = 50, user_id: int = 1) -> List[Dict[str, Any]]:
     """Return recent lesson logs ordered newest first."""
     with _transaction() as conn:
         rows = conn.execute(
-            "SELECT * FROM lesson_logs ORDER BY id DESC LIMIT ?", (limit,)
+            "SELECT * FROM lesson_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            (user_id, limit),
         ).fetchall()
     return [_row_to_dict(r) for r in rows]
 
 
-def set_current_level(level: str) -> None:
+def set_current_level(level: str, user_id: int = 1) -> None:
     """Update user's selected CEFR level."""
     with _transaction(write=True) as conn:
+        _ensure_user_profile(conn, user_id)
         conn.execute(
-            "UPDATE user_profile SET current_level = ?, updated_at = ? WHERE id = 1",
-            (level, datetime.now(timezone.utc).isoformat()),
+            "UPDATE user_profile SET current_level = ?, updated_at = ? WHERE id = ?",
+            (level, datetime.now(timezone.utc).isoformat(), user_id),
         )
 
 
@@ -376,19 +654,22 @@ def _format_needs_work_item(item: Any) -> str:
     return str(item)
 
 
-def get_learning_profile() -> Dict[str, Any]:
+def get_learning_profile(user_id: int = 1) -> Dict[str, Any]:
     """Aggregate student progress, AI-estimated CEFR level, and recurring difficulties."""
-    with _transaction() as conn:
+    with _transaction(write=_is_postgres()) as conn:
+        _ensure_user_profile(conn, user_id)
         profile_row = conn.execute(
-            "SELECT current_level, estimated_level, estimated_subscore, level_reasoning, native_language FROM user_profile WHERE id = 1"
+            "SELECT current_level, estimated_level, estimated_subscore, level_reasoning, native_language FROM user_profile WHERE id = ?",
+            (user_id,),
         ).fetchone()
-        # Progress is cumulative. Only the adaptive feedback uses a rolling window.
         counts = conn.execute(
-            "SELECT level, COUNT(*) AS n, SUM(score) AS points FROM lesson_logs GROUP BY level"
+            "SELECT level, COUNT(*) AS n, SUM(score) AS points FROM lesson_logs WHERE user_id = ? GROUP BY level",
+            (user_id,),
         ).fetchall()
         completed_ids = [
             row["lesson_id"] for row in conn.execute(
-                "SELECT DISTINCT lesson_id FROM lesson_logs ORDER BY lesson_id"
+                "SELECT DISTINCT lesson_id FROM lesson_logs WHERE user_id = ? ORDER BY lesson_id",
+                (user_id,),
             )
         ]
         history = conn.execute(
@@ -396,8 +677,10 @@ def get_learning_profile() -> Dict[str, Any]:
             SELECT weak_areas, went_well, needs_work, homework,
                    caf_complexity, caf_accuracy, caf_fluency
             FROM lesson_logs
+            WHERE user_id = ?
             ORDER BY id DESC LIMIT 100
-            """
+            """,
+            (user_id,),
         ).fetchall()
     current_level = profile_row["current_level"] if profile_row else "A2"
     estimated_level = profile_row["estimated_level"] if profile_row else "A2"
@@ -476,9 +759,9 @@ def get_learning_profile() -> Dict[str, Any]:
     }
 
 
-def get_all_mistakes_and_weak_areas(limit_lessons: int = 50) -> Dict[str, Any]:
+def get_all_mistakes_and_weak_areas(limit_lessons: int = 50, user_id: int = 1) -> Dict[str, Any]:
     """Collect all mistakes, weak areas, and transcript excerpts across all logged lessons."""
-    history = get_lesson_history(limit=limit_lessons)
+    history = get_lesson_history(limit=limit_lessons, user_id=user_id)
     all_mistakes: List[Any] = []
     all_weak_areas: List[str] = []
     transcript_excerpts: List[str] = []
@@ -509,13 +792,15 @@ def _card_key(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
-def add_flashcards(cards: List[Dict[str, Any]], source_lesson_id: str = "") -> List[Dict[str, Any]]:
-    """Insert new AI-generated flashcards, avoiding duplicate fronts or duplicate answers."""
+def add_flashcards(cards: List[Dict[str, Any]], source_lesson_id: str = "", user_id: int = 1) -> List[Dict[str, Any]]:
+    """Insert new AI-generated flashcards for a user, avoiding duplicates."""
     now = datetime.now(timezone.utc).isoformat()
     inserted = []
 
     with _transaction(write=True) as conn:
-        rows = conn.execute("SELECT front, back_answer FROM flashcards").fetchall()
+        rows = conn.execute(
+            "SELECT front, back_answer FROM flashcards WHERE user_id = ?", (user_id,)
+        ).fetchall()
         existing_fronts = {_card_key(row["front"]) for row in rows}
         existing_answers = {_card_key(row["back_answer"]) for row in rows}
         for c in cards:
@@ -534,12 +819,12 @@ def add_flashcards(cards: List[Dict[str, Any]], source_lesson_id: str = "") -> L
             cursor = conn.execute(
                 """
                 INSERT INTO flashcards (
-                    created_at, source_lesson_id, weak_area, category,
+                    user_id, created_at, source_lesson_id, weak_area, category,
                     front, back_answer, back_explanation,
                     repetitions, interval_days, ease_factor, next_review_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 2.5, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 2.5, ?)
                 """,
-                (now, source_lesson_id, weak_area, category, front, back_answer, back_explanation, now),
+                (user_id, now, source_lesson_id, weak_area, category, front, back_answer, back_explanation, now),
             )
             inserted.append({
                 "id": cursor.lastrowid,
@@ -552,8 +837,7 @@ def add_flashcards(cards: List[Dict[str, Any]], source_lesson_id: str = "") -> L
     return inserted
 
 
-def _review_intervals(row: sqlite3.Row) -> Dict[str, int]:
-    """Return the SM-2 delays in seconds, shared by the preview and the actual review."""
+def _review_intervals(row: Any) -> Dict[str, int]:
     if row["repetitions"] == 0:
         days = {"hard": 1, "good": 1, "easy": 4}
     elif row["repetitions"] == 1:
@@ -600,18 +884,18 @@ def _interleave_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return interleaved
 
 
-def get_due_flashcards(limit: int = 30) -> Dict[str, Any]:
+def get_due_flashcards(limit: int = 30, user_id: int = 1) -> Dict[str, Any]:
     """Return flashcards due for spaced-repetition review, interleaved by weak_area/category."""
     now = datetime.now(timezone.utc).isoformat()
     with _transaction() as conn:
         due_rows = conn.execute(
             """
             SELECT * FROM flashcards
-            WHERE next_review_at <= ?
+            WHERE user_id = ? AND next_review_at <= ?
             ORDER BY next_review_at ASC, interval_days ASC, id ASC
             LIMIT ?
             """,
-            (now, limit),
+            (user_id, now, limit),
         ).fetchall()
         stats = conn.execute(
             """
@@ -620,8 +904,9 @@ def get_due_flashcards(limit: int = 30) -> Dict[str, Any]:
                    COUNT(CASE WHEN interval_days >= 7 THEN 1 END) AS mastered_count,
                    MIN(CASE WHEN next_review_at > ? THEN next_review_at END) AS next_review_at
             FROM flashcards
+            WHERE user_id = ?
             """,
-            (now, now),
+            (now, now, user_id),
         ).fetchone()
 
     cards = [dict(row, review_intervals=_review_intervals(row)) for row in due_rows]
@@ -631,8 +916,8 @@ def get_due_flashcards(limit: int = 30) -> Dict[str, Any]:
     }
 
 
-def review_flashcard(card_id: int, rating: str) -> Dict[str, Any]:
-    """Apply Anki-style SM-2 spaced repetition update to a flashcard."""
+def review_flashcard(card_id: int, rating: str, user_id: int = 1) -> Dict[str, Any]:
+    """Apply Anki-style SM-2 spaced repetition update to a user's flashcard."""
     quality_map = {"again": 1, "hard": 3, "good": 4, "easy": 5}
     rating = rating.lower()
     if rating not in quality_map:
@@ -641,10 +926,11 @@ def review_flashcard(card_id: int, rating: str) -> Dict[str, Any]:
 
     with _transaction(write=True) as conn:
         now_dt = datetime.now(timezone.utc)
-        row = conn.execute("SELECT * FROM flashcards WHERE id = ?", (card_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM flashcards WHERE id = ? AND user_id = ?", (card_id, user_id)
+        ).fetchone()
         if not row:
             return {"error": "Flashcard not found"}
-        # Retried requests and simultaneous tabs must not advance the schedule twice.
         if row["next_review_at"] > now_dt.isoformat():
             return dict(row)
 
@@ -661,10 +947,12 @@ def review_flashcard(card_id: int, rating: str) -> Dict[str, Any]:
             UPDATE flashcards
             SET repetitions = ?, interval_days = ?, ease_factor = ?,
                 next_review_at = ?, last_reviewed_at = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
-            (reps, interval, round(ef, 2), next_dt.isoformat(), now_dt.isoformat(), card_id),
+            (reps, interval, round(ef, 2), next_dt.isoformat(), now_dt.isoformat(), card_id, user_id),
         )
-        updated = dict(conn.execute("SELECT * FROM flashcards WHERE id = ?", (card_id,)).fetchone())
+        updated = dict(
+            conn.execute("SELECT * FROM flashcards WHERE id = ? AND user_id = ?", (card_id, user_id)).fetchone()
+        )
 
     return updated

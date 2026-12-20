@@ -24,7 +24,7 @@ import uuid
 import wave
 from typing import Dict, Optional, List, Any, Literal
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException, Query
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, Response, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -33,6 +33,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from server.auth import create_access_token, decode_access_token, hash_password, verify_password
 from server.feedback import CARD_LIST, REPORT, CefrLevel, Correction, evaluation_prompt, generate_json
 from server.recaptcha_validator import RecaptchaValidator
 from server.gemini_live import GeminiLive
@@ -41,6 +42,10 @@ from server.simple_tracker import simpletrack
 from server.config_utils import get_project_id
 from server.db import (
     init_db,
+    create_user,
+    get_user_by_email,
+    get_user_by_id,
+    count_daily_lessons,
     log_lesson,
     get_lesson_history,
     get_session_report,
@@ -76,11 +81,14 @@ REDIS_URL = os.getenv("REDIS_URL")
 GLOBAL_RATE_LIMIT = os.getenv("GLOBAL_RATE_LIMIT", "1000 per hour")
 PER_USER_RATE_LIMIT = os.getenv("PER_USER_RATE_LIMIT", "2 per minute")
 DEV_MODE = os.getenv("DEV_MODE", "true").lower() == "true"
+INVITE_CODE = os.getenv("INVITE_CODE", "").strip()
+DAILY_LESSON_LIMIT = int(os.getenv("DAILY_LESSON_LIMIT", "5"))
+AUTH_COOKIE_NAME = "fluentia_token"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await asyncio.to_thread(init_db)
-    logger.info("SQLite learning database initialized")
+    logger.info("Learning database initialized")
     if REDIS_URL and not DEV_MODE:
         try:
             with redis.from_url(REDIS_URL) as client:
@@ -164,7 +172,122 @@ async def get_status():
     return {
         "mode": mode,
         "missing": missing,
+        "dev_mode": DEV_MODE,
+        "auth_required": not DEV_MODE,
+        "invite_required": bool(INVITE_CODE),
+        "daily_lesson_limit": DAILY_LESSON_LIMIT,
         "recaptcha_site_key": RECAPTCHA_SITE_KEY if not DEV_MODE else None,
+    }
+
+
+class RegisterPayload(BaseModel):
+    email: str = Field(min_length=3, max_length=160)
+    password: str = Field(min_length=6, max_length=128)
+    display_name: str = Field(default="", max_length=80)
+    invite_code: str = Field(default="", max_length=64)
+
+
+class LoginPayload(BaseModel):
+    email: str = Field(min_length=3, max_length=160)
+    password: str = Field(min_length=1, max_length=128)
+
+
+def _extract_bearer_or_cookie(request: Request) -> Optional[str]:
+    cookie_token = request.cookies.get(AUTH_COOKIE_NAME)
+    if cookie_token:
+        return cookie_token
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return None
+
+
+def _set_auth_cookie(response: Response, request: Request, token: str) -> None:
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        max_age=30 * 24 * 3600,
+        path="/",
+    )
+
+
+def require_user_id(request: Request) -> int:
+    token = _extract_bearer_or_cookie(request)
+    if token:
+        claims = decode_access_token(token)
+        if claims and claims.get("sub"):
+            try:
+                return int(claims["sub"])
+            except (TypeError, ValueError):
+                pass
+    if not DEV_MODE:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return 1
+
+
+@app.post("/api/users/register")
+def api_register_user(payload: RegisterPayload, request: Request, response: Response):
+    """Register a new user account (invite-gated when INVITE_CODE is configured)."""
+    if INVITE_CODE and payload.invite_code.strip() != INVITE_CODE:
+        raise HTTPException(status_code=403, detail="Código de convite inválido")
+    if "@" not in payload.email:
+        raise HTTPException(status_code=422, detail="Informe um e-mail válido")
+    try:
+        user = create_user(
+            email=payload.email,
+            display_name=payload.display_name,
+            password_hash=hash_password(payload.password),
+        )
+    except ValueError:
+        raise HTTPException(status_code=409, detail="Este e-mail já está cadastrado")
+    token = create_access_token(user["id"], user["email"], user["display_name"])
+    _set_auth_cookie(response, request, token)
+    return {"user": user, "access_token": token}
+
+
+@app.post("/api/users/login")
+def api_login_user(payload: LoginPayload, request: Request, response: Response):
+    """Authenticate an existing user without MFA and issue an HttpOnly session cookie."""
+    user = get_user_by_email(payload.email)
+    if not user or not verify_password(payload.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="E-mail ou senha inválidos")
+    public_user = {
+        "id": user["id"],
+        "email": user["email"],
+        "display_name": user["display_name"],
+        "created_at": user["created_at"],
+    }
+    token = create_access_token(user["id"], user["email"], user["display_name"])
+    _set_auth_cookie(response, request, token)
+    return {"user": public_user, "access_token": token}
+
+
+@app.post("/api/users/logout")
+def api_logout_user(response: Response):
+    response.delete_cookie(AUTH_COOKIE_NAME, path="/")
+    return {"status": "ok"}
+
+
+@app.get("/api/users/me")
+def api_current_user(request: Request):
+    token = _extract_bearer_or_cookie(request)
+    if token:
+        claims = decode_access_token(token)
+        if claims and claims.get("sub"):
+            user = get_user_by_id(int(claims["sub"]))
+            if user:
+                return {"user": user, "daily_lessons": count_daily_lessons(user["id"]), "daily_limit": DAILY_LESSON_LIMIT}
+    if not DEV_MODE:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return {
+        "user": {"id": 1, "email": "local@fluentia.dev", "display_name": "Local Student"},
+        "daily_lessons": count_daily_lessons(1),
+        "daily_limit": DAILY_LESSON_LIMIT,
+        "dev_mode": True,
     }
 
 
@@ -215,24 +338,24 @@ class EvaluateTranscriptPayload(LessonPayload):
 
 
 @app.get("/api/lessons/history")
-def api_lesson_history(limit: int = Query(50, ge=1, le=200)):
+def api_lesson_history(limit: int = Query(50, ge=1, le=200), user_id: int = Depends(require_user_id)):
     """Return past lesson feedback logs and aggregated learning profile."""
     return {
-        "history": get_lesson_history(limit=limit),
-        "profile": get_learning_profile(),
+        "history": get_lesson_history(limit=limit, user_id=user_id),
+        "profile": get_learning_profile(user_id=user_id),
     }
 
 
 @app.get("/api/lessons/profile")
-def api_lesson_profile():
+def api_lesson_profile(user_id: int = Depends(require_user_id)):
     """Return aggregated weakness profile for adaptive prompt injection."""
-    return get_learning_profile()
+    return get_learning_profile(user_id=user_id)
 
 
 @app.post("/api/lessons/profile/level")
-def api_set_level(payload: LevelUpdatePayload):
+def api_set_level(payload: LevelUpdatePayload, user_id: int = Depends(require_user_id)):
     """Update the student's current CEFR level."""
-    set_current_level(payload.level)
+    set_current_level(payload.level, user_id=user_id)
     return {"status": "ok", "current_level": payload.level}
 
 
@@ -243,12 +366,13 @@ async def _generate_flashcards_from_mistakes(
     native_language: str = "Portuguese",
     source_lesson_id: str = "",
     transcript_excerpts: Optional[List[str]] = None,
+    user_id: int = 1,
 ) -> List[Dict[str, Any]]:
     """Generate Anki-style active-recall flashcards from all mistakes/transcripts, avoiding existing cards."""
     if not mistakes and not weak_areas:
         return []
 
-    with_existing = await asyncio.to_thread(get_due_flashcards, limit=30)
+    with_existing = await asyncio.to_thread(get_due_flashcards, limit=30, user_id=user_id)
     existing_summary = [
         f"- {c['front']} => {c['back_answer']}"
         for c in with_existing.get("due_cards", [])[:30]
@@ -296,20 +420,23 @@ Return a JSON array of objects with keys: "front", "back_answer", "back_explanat
                     "weak_area": weak_areas[idx % len(weak_areas)] if weak_areas else "general",
                 })
 
-    return await asyncio.to_thread(add_flashcards, cards_data, source_lesson_id=source_lesson_id)
+    return await asyncio.to_thread(add_flashcards, cards_data, source_lesson_id=source_lesson_id, user_id=user_id)
 
 
 @app.get("/api/flashcards/due")
-def api_get_due_flashcards(limit: int = Query(30, ge=1, le=200)):
+def api_get_due_flashcards(limit: int = Query(30, ge=1, le=200), user_id: int = Depends(require_user_id)):
     """Return due flashcards and spaced-repetition stats."""
-    return get_due_flashcards(limit=limit)
+    return get_due_flashcards(limit=limit, user_id=user_id)
 
 
 @app.post("/api/flashcards/generate")
-async def api_generate_flashcards(native_language: str = Query("Portuguese", max_length=48)):
-    """Generate NEW non-duplicate flashcards from all lesson mistakes and transcripts in SQLite."""
-    profile = await asyncio.to_thread(get_learning_profile)
-    all_data = await asyncio.to_thread(get_all_mistakes_and_weak_areas, limit_lessons=50)
+async def api_generate_flashcards(
+    native_language: str = Query("Portuguese", max_length=48),
+    user_id: int = Depends(require_user_id),
+):
+    """Generate NEW non-duplicate flashcards from all lesson mistakes and transcripts."""
+    profile = await asyncio.to_thread(get_learning_profile, user_id=user_id)
+    all_data = await asyncio.to_thread(get_all_mistakes_and_weak_areas, limit_lessons=50, user_id=user_id)
     created = await _generate_flashcards_from_mistakes(
         mistakes=all_data.get("mistakes", []),
         weak_areas=all_data.get("weak_areas", []),
@@ -317,24 +444,29 @@ async def api_generate_flashcards(native_language: str = Query("Portuguese", max
         native_language=native_language,
         source_lesson_id="history-sync",
         transcript_excerpts=all_data.get("transcript_excerpts", []),
+        user_id=user_id,
     )
-    due_info = await asyncio.to_thread(get_due_flashcards)
+    due_info = await asyncio.to_thread(get_due_flashcards, user_id=user_id)
     return {"status": "ok", "created_count": len(created), **due_info}
 
 
 @app.post("/api/flashcards/{card_id}/review")
-def api_review_flashcard(card_id: int, payload: FlashcardReviewPayload):
+def api_review_flashcard(
+    card_id: int,
+    payload: FlashcardReviewPayload,
+    user_id: int = Depends(require_user_id),
+):
     """Record an Anki-style SM-2 review rating for a flashcard."""
-    updated = review_flashcard(card_id, payload.rating)
+    updated = review_flashcard(card_id, payload.rating, user_id=user_id)
     if "error" in updated:
         code = 404 if updated["error"] == "Flashcard not found" else 409
         raise HTTPException(status_code=code, detail=updated["error"])
-    return {"status": "ok", "card": updated, **get_due_flashcards()}
+    return {"status": "ok", "card": updated, **get_due_flashcards(user_id=user_id)}
 
 
-async def _save_report(payload: LessonLogPayload):
+async def _save_report(payload: LessonLogPayload, user_id: int = 1):
     record = await asyncio.to_thread(
-        log_lesson, **payload.model_dump(exclude={"native_language"})
+        log_lesson, **payload.model_dump(exclude={"native_language"}), user_id=user_id
     )
     # The lesson is committed. An optional card failure must not trigger a second log.
     if not record.get("replayed") and (record["needs_work"] or record["weak_areas"]):
@@ -345,20 +477,21 @@ async def _save_report(payload: LessonLogPayload):
                 level=record["estimated_cefr"] or record["level"],
                 native_language=payload.native_language,
                 source_lesson_id=record["lesson_id"],
+                user_id=user_id,
             )
         except Exception as exc:
             logger.warning("Saved lesson without new cards (%s)", type(exc).__name__)
-    return {"status": "ok", "record": record, "profile": await asyncio.to_thread(get_learning_profile)}
+    return {"status": "ok", "record": record, "profile": await asyncio.to_thread(get_learning_profile, user_id=user_id)}
 
 
 @app.post("/api/lessons/log")
-async def api_log_lesson(payload: LessonLogPayload):
+async def api_log_lesson(payload: LessonLogPayload, user_id: int = Depends(require_user_id)):
     """Save structured feedback supplied directly by the live tutor, verifying against original audio if available."""
     if payload.session_id and payload.session_id in session_audio_buffers:
         pcm = bytes(session_audio_buffers.pop(payload.session_id, b""))
         wav_bytes = await asyncio.to_thread(_pcm16_to_wav, pcm) if len(pcm) > 3200 else None
         if wav_bytes and payload.transcript_summary.strip():
-            profile = await asyncio.to_thread(get_learning_profile)
+            profile = await asyncio.to_thread(get_learning_profile, user_id=user_id)
             verified = await generate_json(
                 evaluation_prompt(payload, profile, payload.transcript_summary, has_audio=True),
                 REPORT,
@@ -371,17 +504,17 @@ async def api_log_lesson(payload: LessonLogPayload):
                     **payload.model_dump(exclude=set(verified.model_dump().keys())),
                     **verified.model_dump(),
                 )
-    return await _save_report(payload)
+    return await _save_report(payload, user_id=user_id)
 
 
 @app.post("/api/lessons/evaluate")
-async def api_evaluate_lesson(payload: EvaluateTranscriptPayload):
+async def api_evaluate_lesson(payload: EvaluateTranscriptPayload, user_id: int = Depends(require_user_id)):
     """Evaluate student speech. Empty sessions and unavailable models never change progress."""
     if payload.session_id:
-        saved = await asyncio.to_thread(get_session_report, payload.session_id)
+        saved = await asyncio.to_thread(get_session_report, payload.session_id, user_id=user_id)
         if saved:
             return {"status": "ok", "record": {**saved, "replayed": True},
-                    "profile": await asyncio.to_thread(get_learning_profile)}
+                    "profile": await asyncio.to_thread(get_learning_profile, user_id=user_id)}
 
     lines = [line for line in payload.transcript if line.text.strip()]
     if not any(line.speaker in {"Student", "User"} for line in lines):
@@ -392,7 +525,7 @@ async def api_evaluate_lesson(payload: EvaluateTranscriptPayload):
     transcript = "\n".join(f"{line.speaker}: {line.text.strip()}" for line in lines)
     if len(transcript) > 120_000:
         raise HTTPException(status_code=413, detail="Transcript too long")
-    profile = await asyncio.to_thread(get_learning_profile)
+    profile = await asyncio.to_thread(get_learning_profile, user_id=user_id)
     pcm = bytes(session_audio_buffers.get(payload.session_id) or b"") if payload.session_id else b""
     wav_bytes = await asyncio.to_thread(_pcm16_to_wav, pcm) if len(pcm) > 3200 else None
     report = await generate_json(
@@ -419,7 +552,7 @@ async def api_evaluate_lesson(payload: EvaluateTranscriptPayload):
         **payload.model_dump(exclude={"transcript"}),
         **report.model_dump(),
         transcript_summary=transcript,
-    ))
+    ), user_id=user_id)
 
 
 @app.get("/{full_path:path}")
@@ -436,11 +569,19 @@ async def serve_spa(full_path: str):
 @simpletrack("session_start")
 @limiter.limit(GLOBAL_RATE_LIMIT, key_func=get_global_key)
 @limiter.limit(PER_USER_RATE_LIMIT, key_func=get_fingerprint_key)
-async def authenticate(request: Request):
+async def authenticate(request: Request, user_id: int = Depends(require_user_id)):
     """
-    Validates ReCAPTCHA and issues a temporary session token for WebSocket connection.
+    Validates user auth/daily quota (and ReCAPTCHA if configured) and issues a temporary WebSocket token.
     """
     try:
+        if not DEV_MODE and DAILY_LESSON_LIMIT > 0:
+            used_today = await asyncio.to_thread(count_daily_lessons, user_id)
+            if used_today >= DAILY_LESSON_LIMIT:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Limite diário de {DAILY_LESSON_LIMIT} aulas atingido. Volte amanhã!",
+                )
+
         data = await request.json()
         recaptcha_token = data.get("recaptcha_token")
 

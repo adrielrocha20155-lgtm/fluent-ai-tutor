@@ -2,6 +2,7 @@ import './view-missions.js';
 import './view-chat.js';
 import './view-summary.js';
 import './view-flashcards.js';
+import './view-auth.js';
 import { icon } from '../lib/icons.js';
 import { initialPreferences, languageCode, languageOptions, readSetting, saveSetting } from '../lib/preferences.js';
 
@@ -33,6 +34,7 @@ class AppRoot extends HTMLElement {
           </nav>
           <div class="header-tools">
             <button id="preferences" aria-haspopup="dialog" title="Idiomas da aula"></button>
+            <button id="logout-btn" class="icon-button" hidden title="Sair da conta" style="font-size:.82rem;padding:0 10px;width:auto;">Sair</button>
             <button id="theme-toggle" class="icon-button"></button>
           </div>
         </div>
@@ -83,12 +85,55 @@ class AppRoot extends HTMLElement {
     };
     this.applyTheme();
 
-    this.querySelector('#brand-home').onclick = () => this.openSection('missions');
+    this.querySelector('#brand-home').onclick = () => {
+      if (this.view !== 'auth') this.openSection('missions');
+    };
     for (const button of this.querySelectorAll('[data-page]')) {
       button.onclick = () => this.openSection(button.dataset.page);
     }
+    this.logoutBtn = this.querySelector('#logout-btn');
+    this.navEl = this.querySelector('nav');
+    this.logoutBtn.onclick = async () => {
+      if (this.main.firstElementChild?.requestLeave?.() === false) return;
+      await fetch('/api/users/logout', { method: 'POST' }).catch(() => {});
+      this.currentUser = null;
+      this.showAuth();
+    };
+    this.addEventListener('auth-success', event => {
+      this.currentUser = event.detail?.user || null;
+      this.navEl.hidden = false;
+      this.logoutBtn.hidden = false;
+      this.navigate({ view: 'missions' });
+    }, { signal });
     this.addEventListener('navigate', event => this.navigate(event.detail), { signal });
+    this.checkSession();
+  }
+
+  async checkSession() {
+    try {
+      const res = await fetch('/api/users/me');
+      if (res.status === 401) {
+        this.showAuth();
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        this.currentUser = data.user;
+        this.navEl.hidden = false;
+        this.logoutBtn.hidden = Boolean(data.dev_mode);
+        this.navigate({ view: 'missions' });
+        return;
+      }
+    } catch {
+      // Fallback to missions if status check fails unexpectedly.
+    }
     this.navigate({ view: 'missions' });
+  }
+
+  showAuth() {
+    this.navEl.hidden = true;
+    this.logoutBtn.hidden = true;
+    this.navigate({ view: 'auth' });
   }
 
   disconnectedCallback() {
@@ -123,6 +168,7 @@ class AppRoot extends HTMLElement {
   navigate({ view, mission, result, mode, language, fromLanguage }) {
     const previous = this.view;
     const elementName = {
+      auth: 'view-auth',
       chat: 'view-chat', summary: 'view-summary', flashcards: 'view-flashcards',
       missions: 'view-missions', history: 'view-missions',
     }[view];
@@ -130,7 +176,7 @@ class AppRoot extends HTMLElement {
     const page = document.createElement(elementName);
     this.view = view;
     this.dataset.view = view;
-    this.prefsButton.hidden = view === 'chat';
+    this.prefsButton.hidden = view === 'chat' || view === 'auth';
     if (view === 'chat') {
       page.mode = mode || this.preferences.mode;
       page.language = page.mode === 'immergo_immersive' ? language || this.preferences.language : '🇬🇧 English';
