@@ -131,8 +131,16 @@ IMPORTANT STT / ASR EVALUATION RULE (PAST SIMPLE -ed & PHONETIC NEAR-HOMOPHONES)
 - Similarly, if a single word looks like a bizarre/illogical verb choice that is acoustically 1 consonant away from a logical word in context (e.g. "didn't took" when talking about cooking -> likely "didn't cook"), do NOT flag it as a grammar error.
 - Focus grammar corrections on unambiguous errors (e.g., wrong verb choice "make questions", missing subject "is a holiday", wrong word order). You may mention '-ed' pronunciation only as a gentle reminder if helpful.
 
+LESSON SCORING RUBRIC (1 to 5, evaluated fairly relative to target level {payload.level}):
+- 5 (Mastered): Completed lesson objectives smoothly with high accuracy in the target structure, natural vocabulary, and minimal hesitation (0–1 trivial slips).
+- 4 (Strong): Communicated clearly and used the target structure well across most turns; only 1–2 minor errors that did not block meaning, minimal scaffolding needed.
+- 3 (Solid / On-Track): Met the main lesson goal and stayed intelligible, but showed noticeable hesitation, needed occasional scaffolding, or repeated 2–3 clear errors in the target structure.
+- 2 (Developing): Struggled to produce the target structure independently; frequent grammar/vocabulary gaps, fragmented answers, or heavy reliance on tutor hints/native language.
+- 1 (Emerging): Could barely sustain basic turns in English or needed constant translation/word-by-word prompting.
+IMPORTANT: Do NOT default to 3! If the student met the lesson goals with 0–1 minor errors, give 4 or 5. Briefly mention why this score was given in "summary_note".
+
 Return a JSON object with:
-- "score": integer 1 to 5 (1=needs heavy support, 3=solid for level, 5=mastered)
+- "score": integer 1 to 5 following the exact rubric above
 - "estimated_cefr": string, your updated estimate of the student's true spoken English level ("A1", "A2", "B1", "B2", "C1", or "C2") based on grammar accuracy, vocabulary range, and fluency in this transcript + previous profile
 - "cefr_score_0_100": integer 0 to 100 on the CEFR proficiency scale (A1: 0-16, A2: 17-33, B1: 34-50, B2: 51-67, C1: 68-84, C2: 85-100)
 - "level_reasoning": 1-2 sentences in {payload.native_language} explaining why you estimate this CEFR level right now
