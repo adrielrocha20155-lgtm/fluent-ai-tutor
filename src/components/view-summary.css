@@ -87,6 +87,70 @@
 }
 .report-pair .report-natural { background: var(--color-success-bg); font-weight: 600; }
 .report-natural strong { color: var(--color-accent-secondary); }
+.shadowing-tip {
+  font-size: .84rem;
+  color: var(--color-text-sub);
+  margin-bottom: 14px !important;
+}
+.shadowing-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.lesson-report .shadowing-btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: var(--radius-full);
+  border: 1px solid color-mix(in srgb, var(--color-accent-secondary) 35%, transparent);
+  background: var(--color-surface);
+  color: var(--color-accent-secondary);
+  font-size: .76rem;
+  font-weight: 650;
+}
+.lesson-report .shadowing-btn:hover {
+  background: color-mix(in srgb, var(--color-accent-secondary) 14%, var(--color-surface));
+}
+.lesson-report .shadowing-btn.is-playing {
+  background: var(--color-accent-secondary);
+  color: #073b40;
+  border-color: var(--color-accent-secondary);
+}
+.pragmatics-note {
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--color-accent-secondary) 30%, transparent);
+  background: color-mix(in srgb, var(--color-accent-primary-rgb) 8%, var(--color-surface));
+}
+.pragmatics-note strong {
+  display: block;
+  font-size: .78rem;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--color-accent-secondary);
+  margin-bottom: 4px;
+}
+.lesson-report .caf-bars { display: grid; gap: 10px; }
+.lesson-report .caf-row { display: grid; gap: 4px; }
+.lesson-report .caf-row-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: .84rem;
+  color: var(--color-text-sub);
+}
+.lesson-report .caf-row-head b { color: var(--color-text-main); font-variant-numeric: tabular-nums; }
+.lesson-report .caf-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--color-surface-elevated);
+  overflow: hidden;
+}
+.lesson-report .caf-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--color-accent-secondary);
+}
 .lesson-report summary { cursor: pointer; font-weight: 700; }
 .lesson-report summary:focus-visible { outline: 2px solid var(--color-accent-secondary); outline-offset: 4px; }
 .lesson-report .report-transcript { white-space: pre-wrap; margin-top: 14px; }

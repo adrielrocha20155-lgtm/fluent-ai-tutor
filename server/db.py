@@ -84,7 +84,11 @@ def init_db() -> None:
                 homework TEXT DEFAULT '',
                 summary_note TEXT DEFAULT '',
                 transcript_summary TEXT DEFAULT '',
-                duration_seconds INTEGER DEFAULT 0
+                duration_seconds INTEGER DEFAULT 0,
+                caf_complexity INTEGER DEFAULT 0,
+                caf_accuracy INTEGER DEFAULT 0,
+                caf_fluency INTEGER DEFAULT 0,
+                pragmatics_note TEXT DEFAULT ''
             )
             """
         )
@@ -105,6 +109,14 @@ def init_db() -> None:
             conn.execute("ALTER TABLE lesson_logs ADD COLUMN cefr_score_0_100 INTEGER DEFAULT 0")
         if "level_reasoning" not in existing_cols:
             conn.execute("ALTER TABLE lesson_logs ADD COLUMN level_reasoning TEXT DEFAULT ''")
+        if "caf_complexity" not in existing_cols:
+            conn.execute("ALTER TABLE lesson_logs ADD COLUMN caf_complexity INTEGER DEFAULT 0")
+        if "caf_accuracy" not in existing_cols:
+            conn.execute("ALTER TABLE lesson_logs ADD COLUMN caf_accuracy INTEGER DEFAULT 0")
+        if "caf_fluency" not in existing_cols:
+            conn.execute("ALTER TABLE lesson_logs ADD COLUMN caf_fluency INTEGER DEFAULT 0")
+        if "pragmatics_note" not in existing_cols:
+            conn.execute("ALTER TABLE lesson_logs ADD COLUMN pragmatics_note TEXT DEFAULT ''")
 
         conn.execute(
             """
@@ -137,6 +149,16 @@ def _normalize_areas(areas: List[str]) -> List[str]:
     ))
 
 
+def _clamp_caf(value: Any) -> int:
+    """Clamp a CAF metric score to the 0..100 integer range, defaulting to 0."""
+    if value is None or value == "":
+        return 0
+    try:
+        return max(0, min(100, int(value)))
+    except (TypeError, ValueError):
+        return 0
+
+
 def log_lesson(
     lesson_id: str,
     level: str,
@@ -156,11 +178,19 @@ def log_lesson(
     cefr_score_0_100: int = 0,
     level_reasoning: str = "",
     session_id: str | None = None,
+    caf_complexity: int = 0,
+    caf_accuracy: int = 0,
+    caf_fluency: int = 0,
+    pragmatics_note: str = "",
 ) -> Dict[str, Any]:
     """Persist a completed lesson feedback log and update AI-estimated CEFR level."""
     created_at = datetime.now(timezone.utc).isoformat()
     normalized_areas = _normalize_areas(weak_areas)
     session_id = (session_id or "").strip() or None
+    c_val = _clamp_caf(caf_complexity)
+    a_val = _clamp_caf(caf_accuracy)
+    f_val = _clamp_caf(caf_fluency)
+    prag_note = (pragmatics_note or "").strip() if isinstance(pragmatics_note, str) else ""
 
     with _transaction(write=True) as conn:
         # A lost response may cause the browser to submit the same session again.
@@ -177,8 +207,9 @@ def log_lesson(
                 created_at, lesson_id, level, title, topic, grammar_focus,
                 mode, score, estimated_cefr, cefr_score_0_100, level_reasoning,
                 went_well, needs_work, weak_areas,
-                homework, summary_note, transcript_summary, duration_seconds, session_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                homework, summary_note, transcript_summary, duration_seconds, session_id,
+                caf_complexity, caf_accuracy, caf_fluency, pragmatics_note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 created_at,
@@ -200,6 +231,10 @@ def log_lesson(
                 transcript_summary,
                 int(duration_seconds or 0),
                 session_id,
+                c_val,
+                a_val,
+                f_val,
+                prag_note,
             ),
         )
         if estimated_cefr:
@@ -296,6 +331,10 @@ def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "summary_note": row["summary_note"] or "",
         "transcript_summary": row["transcript_summary"] or "",
         "duration_seconds": row["duration_seconds"] or 0,
+        "caf_complexity": row["caf_complexity"] if "caf_complexity" in keys and row["caf_complexity"] is not None else 0,
+        "caf_accuracy": row["caf_accuracy"] if "caf_accuracy" in keys and row["caf_accuracy"] is not None else 0,
+        "caf_fluency": row["caf_fluency"] if "caf_fluency" in keys and row["caf_fluency"] is not None else 0,
+        "pragmatics_note": (row["pragmatics_note"] or "") if "pragmatics_note" in keys else "",
     }
 
 
@@ -353,7 +392,12 @@ def get_learning_profile() -> Dict[str, Any]:
             )
         ]
         history = conn.execute(
-            "SELECT weak_areas, went_well, needs_work, homework FROM lesson_logs ORDER BY id DESC LIMIT 100"
+            """
+            SELECT weak_areas, went_well, needs_work, homework,
+                   caf_complexity, caf_accuracy, caf_fluency
+            FROM lesson_logs
+            ORDER BY id DESC LIMIT 100
+            """
         ).fetchall()
     current_level = profile_row["current_level"] if profile_row else "A2"
     estimated_level = profile_row["estimated_level"] if profile_row else "A2"
@@ -365,9 +409,19 @@ def get_learning_profile() -> Dict[str, Any]:
     detailed_mistakes: List[Dict[str, Any]] = []
     recent_went_well: List[str] = []
     recent_homework = (history[0]["homework"] or "") if history else ""
+    caf_sessions: List[Dict[str, int]] = []
 
     for idx, entry in enumerate(history):
         weak_counter.update(_normalize_areas(_read_list(entry["weak_areas"])))
+        c_score = _clamp_caf(entry["caf_complexity"])
+        a_score = _clamp_caf(entry["caf_accuracy"])
+        f_score = _clamp_caf(entry["caf_fluency"])
+        if c_score > 0 or a_score > 0 or f_score > 0:
+            caf_sessions.append({
+                "complexity": c_score,
+                "accuracy": a_score,
+                "fluency": f_score,
+            })
         if idx < 5:
             for nw in _read_list(entry["needs_work"])[:3]:
                 recent_needs_work.append(_format_needs_work_item(nw))
@@ -375,6 +429,18 @@ def get_learning_profile() -> Dict[str, Any]:
                     detailed_mistakes.append(nw)
             for ww in _read_list(entry["went_well"])[:2]:
                 recent_went_well.append(str(ww))
+
+    if caf_sessions:
+        n_caf = len(caf_sessions)
+        caf_averages = {
+            "complexity": round(sum(s["complexity"] for s in caf_sessions) / n_caf),
+            "accuracy": round(sum(s["accuracy"] for s in caf_sessions) / n_caf),
+            "fluency": round(sum(s["fluency"] for s in caf_sessions) / n_caf),
+        }
+        caf_latest = caf_sessions[0]
+    else:
+        caf_averages = {"complexity": 0, "accuracy": 0, "fluency": 0}
+        caf_latest = {"complexity": 0, "accuracy": 0, "fluency": 0}
 
     total_lessons = sum(row["n"] for row in counts)
     total_points = sum(row["points"] for row in counts)
@@ -405,6 +471,8 @@ def get_learning_profile() -> Dict[str, Any]:
         "detailed_mistakes": detailed_mistakes[:6],
         "recent_went_well": recent_went_well[:4],
         "recent_homework": recent_homework,
+        "caf_averages": caf_averages,
+        "caf_latest": caf_latest,
     }
 
 
@@ -499,15 +567,48 @@ def _review_intervals(row: sqlite3.Row) -> Dict[str, int]:
     return {"again": 60, **{rating: interval * 86400 for rating, interval in days.items()}}
 
 
+def _interleave_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Deterministically reorder due cards to alternate weak_area and category consecutively."""
+    if len(cards) <= 2:
+        return list(cards)
+
+    remaining = list(cards)
+    interleaved: List[Dict[str, Any]] = [remaining.pop(0)]
+
+    while remaining:
+        prev = interleaved[-1]
+        prev_area = str(prev.get("weak_area") or "").casefold()
+        prev_cat = str(prev.get("category") or "").casefold()
+
+        chosen_idx = 0
+        best_tier = 0
+        for idx, candidate in enumerate(remaining):
+            area = str(candidate.get("weak_area") or "").casefold()
+            cat = str(candidate.get("category") or "").casefold()
+            diff_area = area != prev_area
+            diff_cat = cat != prev_cat
+            if diff_area and diff_cat:
+                chosen_idx = idx
+                break
+            tier = 2 if diff_area else (1 if diff_cat else 0)
+            if tier > best_tier:
+                best_tier = tier
+                chosen_idx = idx
+
+        interleaved.append(remaining.pop(chosen_idx))
+
+    return interleaved
+
+
 def get_due_flashcards(limit: int = 30) -> Dict[str, Any]:
-    """Return flashcards due for spaced-repetition review plus overall stats."""
+    """Return flashcards due for spaced-repetition review, interleaved by weak_area/category."""
     now = datetime.now(timezone.utc).isoformat()
     with _transaction() as conn:
         due_rows = conn.execute(
             """
             SELECT * FROM flashcards
             WHERE next_review_at <= ?
-            ORDER BY interval_days ASC, id ASC
+            ORDER BY next_review_at ASC, interval_days ASC, id ASC
             LIMIT ?
             """,
             (now, limit),
@@ -523,9 +624,10 @@ def get_due_flashcards(limit: int = 30) -> Dict[str, Any]:
             (now, now),
         ).fetchone()
 
+    cards = [dict(row, review_intervals=_review_intervals(row)) for row in due_rows]
     return {
         **dict(stats),
-        "due_cards": [dict(row, review_intervals=_review_intervals(row)) for row in due_rows],
+        "due_cards": _interleave_cards(cards),
     }
 
 

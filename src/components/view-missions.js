@@ -2,7 +2,7 @@ import lessons from '../data/lessons.json';
 import { escapeHtml as esc } from '../lib/html.js';
 import { icon } from '../lib/icons.js';
 import { readSetting, saveSetting } from '../lib/preferences.js';
-import { levels, learningPath, matchesLesson, conversationLesson, reviewLesson } from '../lib/practice.js';
+import { levels, learningPath, matchesLesson, conversationLesson, reviewLesson, fluencyDrillLesson } from '../lib/practice.js';
 import './view-missions.css';
 
 const topics = [
@@ -113,6 +113,10 @@ class ViewMissions extends HTMLElement {
       const targeted = this.profile?.recent_needs_work?.length || this.profile?.top_weak_areas?.length;
       this.launch(targeted ? reviewLesson(this.level, this.profile)
         : conversationLesson(this.level, 'Everyday English Conversation & Fluency'));
+    } else if (action === 'fluency_drill') {
+      const topic = this.querySelector('#free-topic-input')?.value.trim()
+        || 'Something memorable from my week or work';
+      this.launch(fluencyDrillLesson(this.level, topic));
     } else if (action === 'clear') {
       this.search.value = '';
       this.renderLessons();
@@ -176,6 +180,12 @@ class ViewMissions extends HTMLElement {
               <input id="free-topic-input" maxlength="200" placeholder="Seu tema de conversa" aria-label="Tema da conversa">
               <button id="start-free-lesson-btn" title="Abrir conversa" aria-label="Abrir conversa">${icon('right')}</button>
             </form>
+            <div class="drill-launch">
+              <button id="start-fluency-drill-btn" type="button" class="btn-secondary" data-action="fluency_drill">
+                ${icon('bars', 17)} Fluency Drill (2m → 90s → 60s)
+              </button>
+              <small>3 rodadas aceleradas para destravar a fala sem correções no meio.</small>
+            </div>
           </section>
           ${this.focusPanel()}
           <details class="study-panel lesson-guide">
@@ -229,6 +239,7 @@ class ViewMissions extends HTMLElement {
         <div>${icon('book', 17)} <b>${total ?? '—'}</b> ${total === 1 ? 'aula feita' : 'aulas feitas'}</div>
         <div>${icon('star', 17)} ${total ? `<b>${score(this.profile.average_score)}</b> de média` : 'Sem média'}</div>
       </div>
+      ${this.cafSummary()}
       <button class="review-link" data-action="flashcards" id="open-flashcards-btn">
         ${icon('cards')} ${due ? `${due} ${due === 1 ? 'cartão para revisar' : 'cartões para revisar'}` : due === 0 && this.deck?.total_cards ? 'Revisões em dia' : 'Ver flashcards'}
         ${icon('right', 17)}
@@ -262,6 +273,27 @@ class ViewMissions extends HTMLElement {
           </button>`;
       }).join('') || `<div class="study-panel no-results" role="status">
         Nenhuma aula encontrada em ${this.level}. <button data-action="clear" class="text-link">Limpar busca</button>
+      </div>`;
+  }
+
+  cafSummary() {
+    const caf = this.profile?.caf_averages;
+    if (!caf || !(caf.complexity || caf.accuracy || caf.fluency)) return '';
+    const metrics = [
+      ['Complexidade', caf.complexity],
+      ['Precisão', caf.accuracy],
+      ['Fluência', caf.fluency],
+    ];
+    return `
+      <div class="caf-bars" aria-label="Médias CAF">
+        ${metrics.map(([label, raw]) => {
+          const val = Math.max(0, Math.min(100, Math.round(Number(raw) || 0)));
+          return `
+            <div class="caf-row">
+              <div class="caf-row-head"><span>${label}</span><b>${val}</b></div>
+              <div class="caf-track"><div class="caf-fill" style="width: ${val}%"></div></div>
+            </div>`;
+        }).join('')}
       </div>`;
   }
 

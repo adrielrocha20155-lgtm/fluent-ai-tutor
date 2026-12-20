@@ -71,6 +71,46 @@ class LiveTranscript extends HTMLElement {
     this.updateTranscript('model', text);
   }
 
+  addNoticingPill({ said, natural, rule_hint } = {}) {
+    if (!said && !natural) return;
+    this.shadowRoot.querySelector('.empty')?.remove();
+    const pill = document.createElement('div');
+    pill.className = 'noticing-pill';
+    pill.setAttribute('role', 'note');
+
+    const badge = document.createElement('span');
+    badge.className = 'noticing-badge';
+    badge.textContent = 'Noticing';
+    pill.append(badge);
+
+    const pair = document.createElement('span');
+    pair.className = 'noticing-pair';
+    if (said) {
+      const s = document.createElement('s');
+      s.lang = 'en';
+      s.textContent = said;
+      pair.append(s, ' → ');
+    }
+    if (natural) {
+      const strong = document.createElement('strong');
+      strong.lang = 'en';
+      strong.textContent = natural;
+      pair.append(strong);
+    }
+    pill.append(pair);
+
+    if (rule_hint) {
+      const hint = document.createElement('span');
+      hint.className = 'noticing-hint';
+      hint.textContent = rule_hint;
+      pill.append(hint);
+    }
+
+    const target = this.lastUserBubble || this.container;
+    target.append(pill);
+    this.scrollToLatest();
+  }
+
   finalizeAll() {
     if (!this.turn) return;
     // Announce the completed turn once instead of reading individual syllables.
@@ -95,6 +135,7 @@ class LiveTranscript extends HTMLElement {
       message.append(text);
       bubble.append(speaker, message);
       this.container.append(bubble);
+      if (role === 'user') this.lastUserBubble = bubble;
       this.turn = { role, text, message, label: speaker.textContent };
     }
 
@@ -164,6 +205,37 @@ class LiveTranscript extends HTMLElement {
         p {
           margin: 3px 0 0;
           line-height: 1.55;
+        }
+        .noticing-pill {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: baseline;
+          gap: 6px 8px;
+          margin-top: 8px;
+          padding: 6px 10px;
+          border-radius: 10px;
+          border: 1px solid color-mix(in srgb, var(--color-accent-secondary) 32%, transparent);
+          background: color-mix(in srgb, var(--color-accent-secondary) 10%, var(--color-surface));
+          font-size: .8rem;
+          line-height: 1.4;
+          color: var(--color-text-main);
+        }
+        .noticing-badge {
+          font-size: .68rem;
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: .04em;
+          color: var(--color-accent-secondary);
+        }
+        .noticing-pair s { color: var(--color-text-sub); }
+        .noticing-pair strong {
+          display: inline;
+          font-size: inherit;
+          color: var(--color-accent-secondary);
+        }
+        .noticing-hint {
+          color: var(--color-text-sub);
+          font-size: .76rem;
         }
         button {
           position: absolute;

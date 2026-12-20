@@ -19,17 +19,54 @@ function sessionMeta(result) {
   return metadata.join(' · ');
 }
 
+const categoryLabels = {
+  'Pragmatics/Register': 'Pragmática & Tom',
+};
+
 function comparison(item) {
   if (typeof item === 'string') return `<p>${escapeHtml(item)}</p>`;
+  const category = categoryLabels[item.category] || item.category || 'Correção';
   return `
     <article>
-      <h3>${escapeHtml(item.category || 'Correção')}</h3>
+      <h3>${escapeHtml(category)}</h3>
       <div class="report-pair">
         ${item.quote ? `<div><strong>Você disse</strong><span lang="en">${escapeHtml(item.quote)}</span></div>` : ''}
-        ${item.correction ? `<div class="report-natural"><strong>Forma natural</strong><span lang="en">${escapeHtml(item.correction)}</span></div>` : ''}
+        ${item.correction ? `
+          <div class="report-natural">
+            <strong>Forma natural</strong>
+            <span lang="en">${escapeHtml(item.correction)}</span>
+            <div class="shadowing-controls">
+              <button type="button" class="shadowing-btn" data-speak="${escapeHtml(item.correction)}" data-rate="0.85" aria-pressed="false" title="Ouvir em ritmo mais lento">Ouvir 0.85x</button>
+              <button type="button" class="shadowing-btn" data-speak="${escapeHtml(item.correction)}" data-rate="1.0" aria-pressed="false" title="Ouvir em velocidade natural">Ouvir 1.0x</button>
+            </div>
+          </div>` : ''}
       </div>
       ${item.explanation ? `<p>${escapeHtml(item.explanation)}</p>` : ''}
     </article>`;
+}
+
+function cafPanel(result) {
+  const { caf_complexity, caf_accuracy, caf_fluency } = result;
+  if (!(caf_complexity || caf_accuracy || caf_fluency)) return '';
+  const metrics = [
+    ['Complexidade', caf_complexity],
+    ['Precisão', caf_accuracy],
+    ['Fluência', caf_fluency],
+  ];
+  return `
+    <section class="glass-panel">
+      <h2>${icon('bars')} Tríade CAF</h2>
+      <div class="caf-bars">
+        ${metrics.map(([label, raw]) => {
+          const val = Math.max(0, Math.min(100, Math.round(Number(raw) || 0)));
+          return `
+            <div class="caf-row">
+              <div class="caf-row-head"><span>${label}</span><b>${val}/100</b></div>
+              <div class="caf-track"><div class="caf-fill" style="width: ${val}%"></div></div>
+            </div>`;
+        }).join('')}
+      </div>
+    </section>`;
 }
 
 function focusedPractice(result) {
@@ -78,6 +115,12 @@ function report(result) {
           </section>` : ''}
         <section class="glass-panel">
           <h2>${icon('chat')} Como falar com mais naturalidade</h2>
+          ${needsWork.length ? `<p class="shadowing-tip">Ouça em 0.85x ou 1.0x e repita em voz alta focando no ritmo.</p>` : ''}
+          ${result.pragmatics_note ? `
+            <div class="pragmatics-note">
+              <strong>Pragmática &amp; Tom</strong>
+              <p>${escapeHtml(result.pragmatics_note)}</p>
+            </div>` : ''}
           ${needsWork.length ? needsWork.map(comparison).join('') : '<p>O tutor não apontou correções nesta aula.</p>'}
         </section>
       </div>
@@ -91,6 +134,7 @@ function report(result) {
             </div>
             ${result.level_reasoning ? `<p>${escapeHtml(result.level_reasoning)}</p>` : ''}
           </section>` : ''}
+        ${cafPanel(result)}
         <section class="glass-panel report-actions">
           <h2>${icon('target')} ${result.homework ? 'Tarefa de 5 minutos' : 'Próximos passos'}</h2>
           ${result.homework ? `<p>${escapeHtml(result.homework)}</p>` : ''}
@@ -118,6 +162,41 @@ class ViewSummary extends HTMLElement {
     this.render();
   }
 
+  disconnectedCallback() {
+    window.speechSynthesis?.cancel();
+  }
+
+  speakPhrase(button) {
+    const text = button.dataset.speak;
+    const rate = Number(button.dataset.rate) || 1.0;
+    const synth = window.speechSynthesis;
+    if (!text || !synth || typeof window.SpeechSynthesisUtterance !== 'function') {
+      button.textContent = 'Áudio indisponível';
+      button.disabled = true;
+      return;
+    }
+    const wasPlaying = button.classList.contains('is-playing');
+    synth.cancel();
+    for (const btn of this.querySelectorAll('.shadowing-btn')) {
+      btn.classList.remove('is-playing');
+      btn.setAttribute('aria-pressed', 'false');
+    }
+    if (wasPlaying) return;
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'en-US';
+    utterance.rate = rate;
+    const clear = () => {
+      button.classList.remove('is-playing');
+      button.setAttribute('aria-pressed', 'false');
+    };
+    utterance.onend = clear;
+    utterance.onerror = clear;
+    button.classList.add('is-playing');
+    button.setAttribute('aria-pressed', 'true');
+    synth.speak(utterance);
+  }
+
   navigate(detail) {
     this.dispatchEvent(new CustomEvent('navigate', { bubbles: true, detail }));
   }
@@ -143,6 +222,9 @@ class ViewSummary extends HTMLElement {
     this.querySelector('#practice-mistakes-btn').onclick = () => this.navigate({
       view: 'chat', mission: focusedPractice(result),
     });
+    for (const button of this.querySelectorAll('.shadowing-btn')) {
+      button.onclick = () => this.speakPhrase(button);
+    }
   }
 }
 

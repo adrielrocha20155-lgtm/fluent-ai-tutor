@@ -185,9 +185,13 @@ class LessonLogPayload(LessonPayload):
     estimated_cefr: CefrLevel | Literal[""] = ""
     cefr_score_0_100: int = Field(default=0, ge=0, le=100)
     level_reasoning: str = ""
+    caf_complexity: int = Field(default=0, ge=0, le=100)
+    caf_accuracy: int = Field(default=0, ge=0, le=100)
+    caf_fluency: int = Field(default=0, ge=0, le=100)
     went_well: list[str] = Field(default_factory=list)
     needs_work: list[Correction | str] = Field(default_factory=list)
     weak_areas: list[str] = Field(default_factory=list)
+    pragmatics_note: str = ""
     homework: str = ""
     summary_note: str = ""
     transcript_summary: str = ""
@@ -272,7 +276,7 @@ Rules:
 - Each card's "front" MUST be an active-recall prompt in {native_language} or fill-in-the-blank in English.
 - "back_answer": The exact natural English phrase/answer.
 - "back_explanation": Concise 1-sentence explanation in {native_language}.
-- "category": "Grammar", "Vocabulary/Phrasing", or "Pronunciation/Fluency".
+- "category": "Grammar", "Vocabulary/Phrasing", "Pronunciation/Fluency", or "Pragmatics/Register".
 - "weak_area": short kebab-case tag.
 
 Return a JSON array of objects with keys: "front", "back_answer", "back_explanation", "category", "weak_area"."""

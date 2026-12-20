@@ -40,9 +40,13 @@ class Evaluation(BaseModel):
     estimated_cefr: CefrLevel
     cefr_score_0_100: int = Field(ge=0, le=100)
     level_reasoning: str
+    caf_complexity: int = Field(default=0, ge=0, le=100)
+    caf_accuracy: int = Field(default=0, ge=0, le=100)
+    caf_fluency: int = Field(default=0, ge=0, le=100)
     went_well: list[str]
     needs_work: list[Correction]
     weak_areas: list[str]
+    pragmatics_note: str = ""
     homework: str
     summary_note: str
 
@@ -164,13 +168,17 @@ Return a JSON object with:
 - "estimated_cefr": string, your updated estimate of the student's true spoken English level ("A1", "A2", "B1", "B2", "C1", or "C2") based on grammar accuracy, vocabulary range, and fluency in this transcript + previous profile
 - "cefr_score_0_100": integer 0 to 100 on the CEFR proficiency scale (A1: 0-16, A2: 17-33, B1: 34-50, B2: 51-67, C1: 68-84, C2: 85-100)
 - "level_reasoning": 1-2 sentences in {payload.native_language} explaining why you estimate this CEFR level right now
+- "caf_complexity": integer 0 to 100 evaluating syntactic & lexical complexity (variety of structures, clauses, connectors, and vocabulary range relative to {payload.level})
+- "caf_accuracy": integer 0 to 100 evaluating grammatical, morphological, and lexical accuracy
+- "caf_fluency": integer 0 to 100 evaluating speech flow, pace, connectedness, and minimal hesitation/fragmentation
 - "went_well": array of 2-3 specific compliments quoting good phrases/grammar the student used (in {payload.native_language}, quoting English phrases)
 - "needs_work": array of up to 4 objects (use [] if there are no clear mistakes, never invent one), each with:
-  - "category": one of "Grammar", "Vocabulary/Phrasing", "Pronunciation/Fluency"
+  - "category": one of "Grammar", "Vocabulary/Phrasing", "Pronunciation/Fluency", "Pragmatics/Register"
   - "quote": exact quote of what the student said
   - "correction": natural corrected English version
   - "explanation": short friendly explanation in {payload.native_language}
 - "weak_areas": array of up to 4 short lowercase kebab-case tags (e.g. "subject-verb-agreement", "past-simple-did", "prepositions-in-on-at", "article-usage", "question-formation")
+- "pragmatics_note": 1 concise sentence in {payload.native_language} evaluating sociolinguistic register, politeness, and hedging—specifically detecting literal/blunt {payload.native_language}->English transfers (e.g. direct imperatives without "could/would", missing hedging like "I think/maybe/actually", or overly formal/abrupt tone) and suggesting a natural phrasing, or "" if tone and register were already natural
 - "homework": 1 actionable 5-minute practice task for before the next lesson (in {payload.native_language})
 - "summary_note": 1-2 sentence encouraging wrap-up and focus for next class (in {payload.native_language})
 """

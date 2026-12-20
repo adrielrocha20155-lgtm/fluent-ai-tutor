@@ -240,6 +240,40 @@
 .chips button:hover { color: var(--color-accent-secondary); border-color: var(--color-accent-secondary); }
 #free-form { background: var(--color-bg); padding: 5px 5px 5px 12px; }
 #free-form button { min-height: 35px; width: 35px; border-radius: 7px; margin: 0; padding: 0; }
+.drill-launch {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border);
+  display: grid;
+  gap: 6px;
+}
+.drill-launch button { width: 100%; }
+.drill-launch small { font-size: .78rem; color: var(--color-text-muted); line-height: 1.4; }
+.caf-bars {
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid var(--color-border);
+  padding-top: 12px;
+}
+.caf-row { display: grid; gap: 4px; }
+.caf-row-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: .78rem;
+  color: var(--color-text-sub);
+}
+.caf-row-head b { color: var(--color-text-main); font-variant-numeric: tabular-nums; }
+.caf-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-surface-elevated);
+  overflow: hidden;
+}
+.caf-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--color-accent-secondary);
+}
 .lesson-guide { font-size: .94rem; font-weight: 600; }
 .lesson-guide p { font-weight: 400; margin-top: 14px; }
 .focus .btn-secondary { width: 100%; }

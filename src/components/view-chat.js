@@ -5,8 +5,19 @@ import { GeminiLiveAPI, MultimodalLiveResponseType as ResponseType } from "../li
 import { AudioStreamer, AudioPlayer } from "../lib/gemini-live/mediaUtils.js";
 import { languageCode } from "../lib/preferences.js";
 import { escapeHtml } from "../lib/html.js";
-import { completionTool, lessonPrompt } from "../lib/lesson-prompt.js";
+import { completionTool, lessonPrompt, noticingTool } from "../lib/lesson-prompt.js";
 import { getRecaptchaToken } from "../lib/recaptcha.js";
+
+const DRILL_ROUNDS = [
+  { round: 1, label: "Rodada 1", duration: 120 },
+  { round: 2, label: "Rodada 2", duration: 90 },
+  { round: 3, label: "Rodada 3", duration: 60 },
+];
+
+function formatCountdown(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
 
 const stateLabels = {
   idle: "Pronto para conversar?",
@@ -48,6 +59,8 @@ class ViewChat extends HTMLElement {
     this.mode = "preply_tutor";
     this.language = "English";
     this.fromLanguage = "Portuguese";
+    this.drillRound = 0;
+    this.drillNotifiedEnd = false;
   }
 
   connectedCallback() {
@@ -87,6 +100,10 @@ class ViewChat extends HTMLElement {
     }));
   }
 
+  get isFluencyDrill() {
+    return this.mission?.mode === "fluency_drill";
+  }
+
   render() {
     const { level, methodology, title, objectives = [] } = this.mission;
     const immersion = this.mode === "immergo_immersive";
@@ -101,13 +118,26 @@ class ViewChat extends HTMLElement {
             <div class="lesson-meta">
               <span>${escapeHtml(level || "Livre")}</span>
               <span>${escapeHtml(methodology || "CLT")}</span>
-              <span>${immersion ? "Imersão" : "Tutor individual"}</span>
+              <span>${this.isFluencyDrill ? "Fluency Drill 4/3/2" : immersion ? "Imersão" : "Tutor individual"}</span>
               <span>${escapeHtml(languageCode(this.fromLanguage) || this.fromLanguage)} → ${escapeHtml(languageCode(this.language) || this.language)}</span>
             </div>
             <h1>${escapeHtml(title)}</h1>
           </div>
           <time id="call-time" aria-label="Duração da aula" role="timer">00:00</time>
         </div>
+        ${this.isFluencyDrill ? `
+          <div class="fluency-drill-bar glass-panel" role="region" aria-label="Estágios do Fluency Drill">
+            <div class="drill-steps">
+              ${DRILL_ROUNDS.map((r, idx) => `
+                <div class="drill-step ${idx === 0 ? "active" : ""}" data-round="${idx}">
+                  <span class="drill-step-label">${r.label} · ${formatCountdown(r.duration)}</span>
+                </div>`).join("")}
+            </div>
+            <div class="drill-controls">
+              <strong id="drill-countdown" aria-live="off">${formatCountdown(DRILL_ROUNDS[0].duration)}</strong>
+              <button id="next-round-btn" class="btn-secondary" disabled>Próxima rodada</button>
+            </div>
+          </div>` : ""}
         ${objectives.length ? `
           <details class="lesson-goals">
             <summary>Objetivos da aula (${objectives.length})</summary>
@@ -186,6 +216,7 @@ class ViewChat extends HTMLElement {
     const isError = phase === "dropped" || phase === "retry";
     const state = phase === "live" ? (this.isMuted ? "muted" : "listening") : phase;
     this.setStatus(isError ? "error" : state, message);
+    this.updateDrillBar(this.isFluencyDrill ? undefined : 0);
   }
 
   bindEvents() {
@@ -237,6 +268,42 @@ class ViewChat extends HTMLElement {
     };
     this.querySelector("#end-call-btn").onclick = () => this.finishSession();
     this.querySelector("#retry-feedback-btn").onclick = () => this.saveFeedback();
+    const nextRoundBtn = this.querySelector("#next-round-btn");
+    if (nextRoundBtn) {
+      nextRoundBtn.onclick = () => this.advanceDrillRound(true);
+    }
+  }
+
+  updateDrillBar(remaining = DRILL_ROUNDS[this.drillRound]?.duration ?? 0) {
+    if (!this.isFluencyDrill) return;
+    const countdown = this.querySelector("#drill-countdown");
+    const nextBtn = this.querySelector("#next-round-btn");
+    if (countdown) countdown.textContent = formatCountdown(remaining);
+    for (const step of this.querySelectorAll(".drill-step")) {
+      const idx = Number(step.dataset.round);
+      step.classList.toggle("active", idx === this.drillRound);
+      step.classList.toggle("done", idx < this.drillRound);
+    }
+    if (nextBtn) {
+      nextBtn.disabled = this.phase !== "live";
+      nextBtn.textContent = this.drillRound < DRILL_ROUNDS.length - 1 ? "Próxima rodada" : "Concluir drill";
+    }
+  }
+
+  advanceDrillRound(manual = false) {
+    if (!this.isFluencyDrill || this.phase !== "live") return;
+    if (this.drillRound >= DRILL_ROUNDS.length - 1) {
+      if (manual) this.finishSession();
+      return;
+    }
+    this.drillRound += 1;
+    this.drillRoundStarted = Date.now();
+    this.drillNotifiedEnd = false;
+    const round = DRILL_ROUNDS[this.drillRound];
+    this.updateDrillBar(round.duration);
+    this.session?.client.sendTextMessage(
+      `Moving to Round ${round.round} (${round.duration} seconds). Briefly cue me in 1 sentence to retell the same story faster!`
+    );
   }
 
   toggleMute() {
@@ -295,6 +362,11 @@ class ViewChat extends HTMLElement {
     client.addFunction(completionTool(args => {
       if (current() && this.hasSpeech) this.finishSession(args);
     }));
+    if (!this.isFluencyDrill) {
+      client.addFunction(noticingTool(args => {
+        if (current()) this.liveText?.addNoticingPill(args);
+      }));
+    }
 
     try {
       // Open both audio contexts inside the user gesture. No PCM is sent before setup.
@@ -318,13 +390,18 @@ class ViewChat extends HTMLElement {
       userViz.setActive(!this.isMuted);
       this.querySelector("#model-viz").connect(player.audioContext, player.gainNode);
       session.started = Date.now();
+      if (this.isFluencyDrill) {
+        this.drillRoundStarted ??= Date.now();
+      }
       session.timer = setInterval(() => this.updateTimer(), 1000);
       this.setPhase("live");
       this.status.focus({ preventScroll: true });
 
       const opening = this.hasSpeech
         ? `We reconnected. Continue smoothly using this recent dialogue as context: ${JSON.stringify(this.transcript.slice(-4))}`
-        : "Begin the lesson now. Greet me and ask the first warm-up question, then wait for my answer.";
+        : this.isFluencyDrill
+          ? "Begin the 4/3/2 Fluency Drill now. Briefly invite me to start Round 1 (2 minutes) on the topic, then listen without interrupting."
+          : "Begin the lesson now. Greet me and ask the first warm-up question, then wait for my answer.";
       client.sendTextMessage(opening + (this.slowMode ? " Speak slightly slower and enunciate clearly." : ""));
     } catch (error) {
       drop(connectionMessage(error));
@@ -337,6 +414,21 @@ class ViewChat extends HTMLElement {
     const seconds = Math.floor(elapsed / 1000);
     this.querySelector("#call-time").textContent = [Math.floor(seconds / 60), seconds % 60]
       .map(value => String(value).padStart(2, "0")).join(":");
+    if (this.isFluencyDrill && this.phase === "live" && this.drillRoundStarted) {
+      const round = DRILL_ROUNDS[this.drillRound];
+      const remaining = Math.max(0, round.duration - Math.floor((Date.now() - this.drillRoundStarted) / 1000));
+      this.updateDrillBar(remaining);
+      if (remaining === 0) {
+        if (this.drillRound < DRILL_ROUNDS.length - 1) {
+          this.advanceDrillRound(false);
+        } else if (!this.drillNotifiedEnd) {
+          this.drillNotifiedEnd = true;
+          this.session?.client.sendTextMessage(
+            "Round 3 (60s) time is up! Briefly praise my fluency and call complete_mission."
+          );
+        }
+      }
+    }
     return elapsed;
   }
 
@@ -407,6 +499,10 @@ class ViewChat extends HTMLElement {
             if (client.callFunction(call.name, call.args) === false && this.hasSpeech) this.finishSession();
             break;
           }
+          if (call.name === "report_noticing") {
+            client.callFunction(call.name, call.args);
+            if (call.id) client.sendToolResponse(call.id, { status: "shown" });
+          }
         }
         break;
       case ResponseType.INPUT_TRANSCRIPTION:
@@ -462,11 +558,11 @@ class ViewChat extends HTMLElement {
     };
 
     if (feedback?.score && feedback.estimated_cefr && feedback.cefr_score_0_100 != null) {
-      const { score, estimated_cefr, cefr_score_0_100, level_reasoning, went_well, needs_work,
-        weak_areas, homework, summary_note } = feedback;
+      const { score, estimated_cefr, cefr_score_0_100, caf_complexity, caf_accuracy, caf_fluency,
+        level_reasoning, went_well, needs_work, weak_areas, pragmatics_note, homework, summary_note } = feedback;
       this.feedback = {
-        score, estimated_cefr, cefr_score_0_100, level_reasoning, went_well, needs_work,
-        weak_areas, homework, summary_note,
+        score, estimated_cefr, cefr_score_0_100, caf_complexity, caf_accuracy, caf_fluency,
+        level_reasoning, went_well, needs_work, weak_areas, pragmatics_note, homework, summary_note,
         transcript_summary: this.transcript.map(t => `${t.speaker}: ${t.text}`).join("\n"),
       };
     }

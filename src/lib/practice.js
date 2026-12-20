@@ -68,3 +68,30 @@ export function reviewLesson(level, profile) {
     ]
   };
 }
+
+export function fluencyDrillLesson(level, topic = 'Something memorable from my week or work') {
+  return {
+    id: `fluency-drill-${Date.now()}`,
+    level,
+    order: 0,
+    mode: 'fluency_drill',
+    module: 'Fluency Development (4/3/2)',
+    title: `Fluency Drill: ${topic}`,
+    methodology: '4/3/2',
+    grammar_focus: 'Automaticity & lexical access speed (zero mid-speech corrections)',
+    communicative_function: `Retell the same story faster across 3 rounds (2:00 → 1:30 → 1:00)`,
+    vocabulary_focus: `Familiar vocabulary for: ${topic}`,
+    pronunciation_focus: 'Speech rate, smoothness & reduced hesitation',
+    desc: `Treino de fluência em 3 rodadas aceleradas (2m → 90s → 60s) sobre: ${topic}`,
+    warmup_prompt: `Tell me about "${topic}" for 2 minutes without worrying about mistakes.`,
+    roleplay_scenario: `3-round 4/3/2 fluency drill on "${topic}" with increasing time pressure.`,
+    target_role: 'Fluency Coach',
+    is_free_topic: true,
+    custom_topic: topic,
+    objectives: [
+      'Rodada 1 (2:00): Fale com liberdade usando vocabulário familiar',
+      'Rodada 2 (1:30): Reconte a mesma história com mais agilidade',
+      'Rodada 3 (1:00): Versão final rápida, fluida e sem pausas'
+    ]
+  };
+}

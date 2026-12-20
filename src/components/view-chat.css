@@ -74,6 +74,55 @@ view-chat .lesson-goals summary {
 
 view-chat .lesson-goals ul { margin: 4px 0 6px; padding-left: 24px; }
 
+view-chat .fluency-drill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+view-chat .drill-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+view-chat .drill-step {
+  padding: 6px 12px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-elevated);
+  color: var(--color-text-sub);
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+
+view-chat .drill-step.active {
+  border-color: var(--color-accent-secondary);
+  background: var(--color-success-bg);
+  color: var(--color-accent-secondary);
+}
+
+view-chat .drill-step.done {
+  opacity: 0.65;
+  text-decoration: line-through;
+}
+
+view-chat .drill-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-left: auto;
+}
+
+view-chat #drill-countdown {
+  font-size: 1.15rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-accent-secondary);
+}
+
 .classroom-main {
   flex: 1;
   display: grid;
