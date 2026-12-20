@@ -90,7 +90,8 @@ async def generate_json(
     models = [os.getenv("EVAL_MODEL", "gemini-3.8-flash"), "gemini-flash-lite-latest"]
     if cards:
         models.reverse()
-    timeout = 8 if cards else (30 if audio_wav else 12)
+    # The Gemini API rejects client deadlines below 10s (400 INVALID_ARGUMENT).
+    timeout = 15 if cards else (30 if audio_wav else 12)
     contents: object = (
         [types.Part.from_bytes(data=audio_wav, mime_type="audio/wav"), prompt]
         if audio_wav
@@ -119,7 +120,10 @@ async def generate_json(
                     except (ValidationError, ValueError, TypeError):
                         logger.warning("Invalid lesson JSON from %s", model)
                     except Exception as exc:
-                        logger.warning("Generation with %s failed (%s)", model, type(exc).__name__)
+                        logger.warning(
+                            "Generation with %s failed (%s, code=%s)",
+                            model, type(exc).__name__, getattr(exc, "code", None),
+                        )
     except Exception as exc:
         logger.warning("Generation client unavailable (%s)", type(exc).__name__)
     return None
