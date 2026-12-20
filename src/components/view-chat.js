@@ -467,7 +467,7 @@ class ViewChat extends HTMLElement {
       this.feedback = {
         score, estimated_cefr, cefr_score_0_100, level_reasoning, went_well, needs_work,
         weak_areas, homework, summary_note,
-        transcript_summary: this.transcript.map(t => `${t.speaker}: ${t.text}`).join("\n").slice(0, 2000),
+        transcript_summary: this.transcript.map(t => `${t.speaker}: ${t.text}`).join("\n"),
       };
     }
     this.saveFeedback();

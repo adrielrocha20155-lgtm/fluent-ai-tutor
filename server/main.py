@@ -414,7 +414,7 @@ async def api_evaluate_lesson(payload: EvaluateTranscriptPayload):
     return await _save_report(LessonLogPayload(
         **payload.model_dump(exclude={"transcript"}),
         **report.model_dump(),
-        transcript_summary=transcript[:2000],
+        transcript_summary=transcript,
     ))
 
 
