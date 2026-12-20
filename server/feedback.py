@@ -63,17 +63,19 @@ async def generate_json(
     else:
         return None
 
-    models = [os.getenv("EVAL_MODEL", "gemini-3.5-flash"), "gemini-flash-lite-latest"]
+    models = [os.getenv("EVAL_MODEL", "gemini-3.8-flash"), "gemini-flash-lite-latest"]
     if cards:
         models.reverse()
-    timeout = 8 if cards else (20 if audio_wav else 12)
+    timeout = 8 if cards else (30 if audio_wav else 12)
     contents: object = (
         [types.Part.from_bytes(data=audio_wav, mime_type="audio/wav"), prompt]
         if audio_wav
         else prompt
     )
     try:
-        with genai.Client(**options, http_options=types.HttpOptions(timeout=timeout * 1000)) as client:
+        with genai.Client(
+            **options, http_options=types.HttpOptions(timeout=timeout * 1000, api_version="v1beta")
+        ) as client:
             async with client.aio as api:
                 for model in dict.fromkeys(models):
                     try:

@@ -39,7 +39,9 @@ def _live_config(setup: dict) -> types.LiveConnectConfig:
         proactivity=setup.get("proactivity"),
         realtime_input_config=setup.get("realtime_input_config"),
         input_audio_transcription=(
-            types.AudioTranscriptionConfig() if "input_audio_transcription" in setup else None
+            types.AudioTranscriptionConfig(language_codes=["en-US"])
+            if "input_audio_transcription" in setup
+            else None
         ),
         output_audio_transcription=(
             types.AudioTranscriptionConfig() if "output_audio_transcription" in setup else None
@@ -90,7 +92,7 @@ class GeminiLive:
     def _create_client(self):
         api_key = os.getenv("GEMINI_API_KEY")
         if api_key and api_key not in {"your-api-key", "your_api_key_here"}:
-            return genai.Client(api_key=api_key)
+            return genai.Client(api_key=api_key, http_options={"api_version": "v1alpha"})
         return genai.Client(vertexai=True, project=self.project_id, location=self.location)
 
     def register_tool(self, func: Callable):

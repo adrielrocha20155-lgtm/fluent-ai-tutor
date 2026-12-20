@@ -130,7 +130,7 @@ TOKEN_EXPIRY_SECONDS = 30
 
 # Bounded per-session PCM16 audio buffers so post-lesson evaluation hears original speech
 session_audio_buffers: Dict[str, bytearray] = {}
-MAX_AUDIO_BYTES_PER_SESSION = 16000 * 2 * 600  # 10 minutes of 16kHz mono PCM16
+MAX_AUDIO_BYTES_PER_SESSION = 16000 * 2 * 420  # 7 min of 16kHz mono PCM16 (~13.4 MB, safely < 20 MB base64)
 MAX_AUDIO_SESSIONS = 10
 
 
@@ -349,7 +349,24 @@ async def _save_report(payload: LessonLogPayload):
 
 @app.post("/api/lessons/log")
 async def api_log_lesson(payload: LessonLogPayload):
-    """Save structured feedback supplied directly by the live tutor."""
+    """Save structured feedback supplied directly by the live tutor, verifying against original audio if available."""
+    if payload.session_id and payload.session_id in session_audio_buffers:
+        pcm = bytes(session_audio_buffers.pop(payload.session_id, b""))
+        wav_bytes = await asyncio.to_thread(_pcm16_to_wav, pcm) if len(pcm) > 3200 else None
+        if wav_bytes and payload.transcript_summary.strip():
+            profile = await asyncio.to_thread(get_learning_profile)
+            verified = await generate_json(
+                evaluation_prompt(payload, profile, payload.transcript_summary, has_audio=True),
+                REPORT,
+                PROJECT_ID,
+                LOCATION,
+                audio_wav=wav_bytes,
+            )
+            if verified is not None:
+                payload = LessonLogPayload(
+                    **payload.model_dump(exclude=set(verified.model_dump().keys())),
+                    **verified.model_dump(),
+                )
     return await _save_report(payload)
 
 
@@ -364,6 +381,8 @@ async def api_evaluate_lesson(payload: EvaluateTranscriptPayload):
 
     lines = [line for line in payload.transcript if line.text.strip()]
     if not any(line.speaker in {"Student", "User"} for line in lines):
+        if payload.session_id:
+            session_audio_buffers.pop(payload.session_id, None)
         return {"status": "incomplete"}
 
     transcript = "\n".join(f"{line.speaker}: {line.text.strip()}" for line in lines)
@@ -497,8 +516,9 @@ async def websocket_endpoint(
                 chunk = message["bytes"]
                 if session_id and session_id in session_audio_buffers:
                     buf = session_audio_buffers[session_id]
-                    if len(buf) + len(chunk) <= MAX_AUDIO_BYTES_PER_SESSION:
-                        buf.extend(chunk)
+                    buf.extend(chunk)
+                    if len(buf) > MAX_AUDIO_BYTES_PER_SESSION:
+                        del buf[: len(buf) - MAX_AUDIO_BYTES_PER_SESSION]
                 await audio_input_queue.put(chunk)
             elif message.get("text"):
                 try:
