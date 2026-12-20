@@ -14,165 +14,187 @@
  * limitations under the License.
  */
 
+import { icon } from '../lib/icons.js';
+import { languageCode } from '../lib/preferences.js';
+
 class LiveTranscript extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: 'open' });
+    this.followLatest = true;
     this.render();
+    this.container = this.shadowRoot.querySelector('.transcript-container');
+    this.latest = this.shadowRoot.querySelector('button');
+    this.status = this.shadowRoot.querySelector('[role="status"]');
+    this.container.addEventListener('scroll', () => {
+      const { scrollHeight, scrollTop, clientHeight } = this.container;
+      if (!clientHeight) return;
+      this.followLatest = scrollHeight - scrollTop - clientHeight < 20;
+      this.latest.hidden = this.followLatest;
+    });
+    this.latest.onclick = () => {
+      this.followLatest = true;
+      this.latest.hidden = true;
+      this.container.focus({ preventScroll: true });
+      this.scrollToLatest();
+    };
+    // Space scrolls the transcript or activates its button, without toggling the mic.
+    this.shadowRoot.addEventListener('keydown', event => {
+      if (event.code === 'Space') event.stopPropagation();
+    });
+    this.resizeObserver = new ResizeObserver(() => this.scrollToLatest());
   }
 
   connectedCallback() {
-    this.render();
+    this.resizeObserver.observe(this.container);
   }
 
-  addInputTranscript(text, isFinal) {
-    this.updateTranscript('user', text, isFinal);
+  disconnectedCallback() {
+    this.resizeObserver.disconnect();
+    cancelAnimationFrame(this.scrollFrame);
+    this.scrollFrame = null;
   }
 
-  addOutputTranscript(text, isFinal) {
-    this.updateTranscript('model', text, isFinal);
+  scrollToLatest() {
+    if (!this.followLatest || this.scrollFrame != null || !this.isConnected) return;
+    this.scrollFrame = requestAnimationFrame(() => {
+      this.scrollFrame = null;
+      if (this.followLatest) this.container.scrollTop = this.container.scrollHeight;
+    });
+  }
+
+  addInputTranscript(text) {
+    this.updateTranscript('user', text);
+  }
+
+  addOutputTranscript(text) {
+    this.updateTranscript('model', text);
   }
 
   finalizeAll() {
-    const container = this.shadowRoot.querySelector('.transcript-container');
-    if (!container) return;
-    const activeBubbles = container.querySelectorAll('.bubble.temp');
-    activeBubbles.forEach(b => {
-      b.classList.remove('temp');
-      b.dataset.role = null;
-    });
+    if (!this.turn) return;
+    // Announce the completed turn once instead of reading individual syllables.
+    this.status.replaceChildren(this.turn.label + '. ', this.turn.message.cloneNode(true));
+    this.turn = null;
   }
 
-  updateTranscript(role, text, isFinal) {
-    const container = this.shadowRoot.querySelector('.transcript-container');
-    if (!container) return;
-
-    // Finalize other roles (implicit turn switch)
-    const activeBubbles = container.querySelectorAll('.bubble.temp');
-    activeBubbles.forEach(b => {
-      if (b.dataset.role !== role) {
-        b.classList.remove('temp');
-        b.dataset.role = null;
-      }
-    });
-
-    // Find existing temporary bubble for this role
-    let bubble = container.querySelector(`.bubble.temp[data-role="${role}"]`);
-
-    if (!bubble) {
-      // Create new bubble
-      bubble = document.createElement('div');
-      bubble.className = `bubble temp ${role}`;
-      bubble.dataset.role = role;
-      container.appendChild(bubble);
-
-      // Auto scroll
-      container.scrollTop = container.scrollHeight;
+  updateTranscript(role, chunk) {
+    if (!chunk) return;
+    if (this.turn && this.turn.role !== role) this.finalizeAll();
+    if (!this.turn) {
+      if (!chunk.trim()) return;
+      this.shadowRoot.querySelector('.empty')?.remove();
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble ' + role;
+      const speaker = document.createElement('strong');
+      speaker.textContent = role === 'user' ? 'Você' : 'Tutor';
+      const message = document.createElement('p');
+      message.lang = languageCode(this.closest('view-chat')?.language)?.toLowerCase() || 'en';
+      message.dir = 'auto';
+      const text = document.createTextNode('');
+      message.append(text);
+      bubble.append(speaker, message);
+      this.container.append(bubble);
+      this.turn = { role, text, message, label: speaker.textContent };
     }
 
-    if (!text) return;
-
-    // Gemini Live streams subword tokens with leading spaces at word boundaries
-    // (e.g., " cook" + "ed"), so do NOT inject artificial spaces between chunks.
-    const span = document.createElement('span');
-    span.textContent = text;
-    span.className = 'fade-span';
-    bubble.appendChild(span);
-
-    // Note: We ignore isFinal here because the backend might be sending it prematurely for chunks.
-    // We rely on role-switching or explicit finalizeAll() calls to close bubbles.
-
-    // Auto scroll to bottom
-    container.scrollTop = container.scrollHeight;
+    // Only a speaker change or finalizeAll ends the turn. Subwords such as
+    // " cook" + "ed" must keep the original spaces, even across STT segments.
+    this.turn.text.appendData(chunk);
+    this.scrollToLatest();
   }
 
   render() {
-    if (this.shadowRoot.innerHTML.trim() !== '') return;
-
     this.shadowRoot.innerHTML = `
       <style>
         :host {
           display: block;
-          width: 100%;
-          height: 100%;
+          position: relative;
           overflow: hidden;
-          font-family: var(--font-body, system-ui, sans-serif);
+          min-width: 0;
         }
-
         .transcript-container {
-          height: 100%;
+          position: absolute;
+          inset: 0;
           overflow-y: auto;
-          padding: 1rem;
-          /* padding-bottom removed in favor of spacer */
-          display: flex;
-          flex-direction: column;
-          gap: 0.5rem;
-          scroll-behavior: smooth;
-          /* Seamless fade effect - fixed size fade */
-          mask-image: linear-gradient(to bottom, transparent 0px, black 60px, black calc(100% - 60px), transparent 100%);
-          -webkit-mask-image: linear-gradient(to bottom, transparent 0px, black 60px, black calc(100% - 60px), transparent 100%);
+          scrollbar-width: thin;
+          padding: 16px;
         }
-
-        /* Robust spacer to ensure scrolling clears the bottom fade */
-        .transcript-container::after {
-          content: "";
-          display: block;
-          min-height: 120px; 
-          flex-shrink: 0;
+        .transcript-container:focus-visible,
+        button:focus-visible {
+          outline: 2px solid var(--color-accent-secondary);
+          outline-offset: -3px;
         }
-
-        /* Bubble animation for the CONTAINER itself (optional, mainly for first appearance) */
+        .empty {
+          display: grid;
+          align-content: center;
+          justify-items: center;
+          gap: 12px;
+          text-align: center;
+          margin: auto;
+          max-width: 34ch;
+          min-height: 100%;
+          color: var(--color-text-sub);
+          font-size: .95rem;
+          line-height: 1.6;
+        }
+        .empty svg { color: var(--color-accent-secondary); }
         .bubble {
-          max-width: 80%;
-          padding: 0.5rem 1rem;
-          font-size: 1.1rem;
-          line-height: 1.5;
-          animation: popIn 0.5s ease forwards; 
-          word-wrap: break-word;
-          /* opacity handled by animation */
+          width: fit-content;
+          max-width: 88%;
+          box-sizing: border-box;
+          padding: 10px 14px;
+          border-radius: 4px 14px 14px;
+          background: var(--color-surface-elevated);
+          color: var(--color-text-main);
+          overflow-wrap: anywhere;
         }
-
-        .fade-span {
-          animation: fadeIn 1.5s ease forwards;
-          opacity: 0;
-        }
-
-        .bubble.model {
-          align-self: flex-start;
-          color: var(--color-text-main, #e0e0e0);
-          text-align: left;
-        }
-
+        .bubble + .bubble { margin-top: 14px; }
         .bubble.user {
-          align-self: flex-end;
-          color: var(--color-accent-primary, #5c6b48); /* Accent color for user */
-          text-align: right;
-          font-weight: 500;
+          margin-inline-start: auto;
+          background: rgba(var(--color-accent-primary-rgb), .13);
+          border-radius: 14px 4px 14px 14px;
         }
-
-        .bubble.temp {
-          opacity: 0.7;
+        strong {
+          display: block;
+          font-size: .8rem;
+          color: var(--color-text-sub);
         }
-
-        @keyframes popIn {
-          0% { opacity: 0; transform: translateY(10px); }
-          100% { opacity: 1; transform: translateY(0); }
+        .user strong { color: var(--color-accent-secondary); }
+        p {
+          margin: 3px 0 0;
+          line-height: 1.55;
         }
-
-        @keyframes fadeIn {
-          0% { opacity: 0; transform: translateY(5px); }
-          100% { opacity: 1; transform: translateY(0); }
+        button {
+          position: absolute;
+          inset: auto 50% 10px auto;
+          transform: translateX(50%);
+          background: var(--color-surface);
+          color: var(--color-accent-secondary);
+          border: var(--glass-border);
+          border-radius: var(--radius-full);
+          box-shadow: var(--shadow-sm);
+          padding: 10px 16px;
+          font: 700 .85rem var(--font-body);
+          white-space: nowrap;
+          cursor: pointer;
         }
-
-        /* Scrollbar styling - hidden for cleaner look or minimal */
-        .transcript-container::-webkit-scrollbar {
-          width: 0px; /* Hide scrollbar for seamless feel */
-          background: transparent;
+        [role="status"] {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          overflow: hidden;
+          clip-path: inset(50%);
         }
       </style>
-      <div class="transcript-container">
-        <!-- Transcripts go here -->
+      <div class="transcript-container" role="region" aria-label="Falas da aula" tabindex="0">
+        <div class="empty">
+          ${icon('chat', 32)}
+          Fale no seu ritmo. Suas falas e as do tutor vão aparecer aqui durante a aula.
+        </div>
       </div>
+      <button hidden>Ir para a última fala ↓</button>
+      <div role="status" aria-atomic="true"></div>
     `;
   }
 }

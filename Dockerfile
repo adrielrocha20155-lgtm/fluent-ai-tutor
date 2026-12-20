@@ -22,7 +22,7 @@ COPY . .
 RUN npm run build
 
 # Stage 2: Set up the Backend
-FROM python:3.10-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 

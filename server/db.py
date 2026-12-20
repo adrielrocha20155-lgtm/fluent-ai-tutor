@@ -2,8 +2,9 @@ import json
 import os
 import sqlite3
 from collections import Counter
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List
 
 DB_PATH = os.getenv("LEARNING_DB_PATH", os.path.join("data", "learning.db"))
 
@@ -15,9 +16,21 @@ def _get_connection() -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def _transaction(*, write: bool = False) -> Iterator[sqlite3.Connection]:
+    """Use a consistent snapshot, reserving the writer before read/modify/write."""
+    # sqlite3's context manager commits or rolls back but does not close the file.
+    with closing(_get_connection()) as conn, conn:
+        if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            init_db()
+        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield conn
+
+
 def init_db() -> None:
     """Create database tables and migrate missing columns if needed."""
-    with _get_connection() as conn:
+    with closing(_get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS user_profile (
@@ -53,6 +66,7 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS lesson_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
                 created_at TEXT NOT NULL,
                 lesson_id TEXT NOT NULL,
                 level TEXT NOT NULL,
@@ -78,6 +92,9 @@ def init_db() -> None:
             row["name"]
             for row in conn.execute("PRAGMA table_info(lesson_logs)").fetchall()
         }
+        if "session_id" not in existing_cols:
+            conn.execute("ALTER TABLE lesson_logs ADD COLUMN session_id TEXT")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS lesson_session ON lesson_logs(session_id)")
         if "homework" not in existing_cols:
             conn.execute("ALTER TABLE lesson_logs ADD COLUMN homework TEXT DEFAULT ''")
         if "transcript_summary" not in existing_cols:
@@ -108,7 +125,16 @@ def init_db() -> None:
             )
             """
         )
-        conn.commit()
+        conn.execute("CREATE INDEX IF NOT EXISTS flashcards_due ON flashcards(next_review_at)")
+        if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            conn.execute("PRAGMA user_version = 1")
+
+
+def _normalize_areas(areas: List[str]) -> List[str]:
+    # Count a recurring difficulty at most once per lesson.
+    return list(dict.fromkeys(
+        "-".join(area.lower().split()) for area in areas if isinstance(area, str) and area.strip()
+    ))
 
 
 def log_lesson(
@@ -129,23 +155,30 @@ def log_lesson(
     estimated_cefr: str = "",
     cefr_score_0_100: int = 0,
     level_reasoning: str = "",
+    session_id: str | None = None,
 ) -> Dict[str, Any]:
     """Persist a completed lesson feedback log and update AI-estimated CEFR level."""
-    init_db()
     created_at = datetime.now(timezone.utc).isoformat()
-    normalized_areas = [
-        a.strip().lower().replace(" ", "-") for a in weak_areas if a and a.strip()
-    ]
+    normalized_areas = _normalize_areas(weak_areas)
+    session_id = (session_id or "").strip() or None
 
-    with _get_connection() as conn:
+    with _transaction(write=True) as conn:
+        # A lost response may cause the browser to submit the same session again.
+        # Legacy callers pass NULL, so repeat practice of a lesson remains possible.
+        if session_id:
+            previous = conn.execute(
+                "SELECT * FROM lesson_logs WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if previous:
+                return {**_row_to_dict(previous), "replayed": True}
         cursor = conn.execute(
             """
             INSERT INTO lesson_logs (
                 created_at, lesson_id, level, title, topic, grammar_focus,
                 mode, score, estimated_cefr, cefr_score_0_100, level_reasoning,
                 went_well, needs_work, weak_areas,
-                homework, summary_note, transcript_summary, duration_seconds
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                homework, summary_note, transcript_summary, duration_seconds, session_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 created_at,
@@ -166,6 +199,7 @@ def log_lesson(
                 summary_note,
                 transcript_summary,
                 int(duration_seconds or 0),
+                session_id,
             ),
         )
         if estimated_cefr:
@@ -175,32 +209,10 @@ def log_lesson(
                 SET estimated_level = ?, estimated_subscore = ?, level_reasoning = ?, updated_at = ?
                 WHERE id = 1
                 """,
-                (estimated_cefr, int(cefr_score_0_100 or 25), level_reasoning, created_at),
+                (estimated_cefr, int(cefr_score_0_100 or 0), level_reasoning, created_at),
             )
-        conn.commit()
-        row_id = cursor.lastrowid
-
-    return {
-        "id": row_id,
-        "created_at": created_at,
-        "lesson_id": lesson_id,
-        "level": level,
-        "title": title,
-        "topic": topic,
-        "grammar_focus": grammar_focus,
-        "mode": mode,
-        "score": int(score),
-        "estimated_cefr": estimated_cefr,
-        "cefr_score_0_100": int(cefr_score_0_100 or 0),
-        "level_reasoning": level_reasoning,
-        "went_well": went_well,
-        "needs_work": needs_work,
-        "weak_areas": normalized_areas,
-        "homework": homework,
-        "summary_note": summary_note,
-        "transcript_summary": transcript_summary,
-        "duration_seconds": int(duration_seconds or 0),
-    }
+        saved = conn.execute("SELECT * FROM lesson_logs WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        return _row_to_dict(saved)
 
 
 def update_lesson_evaluation(
@@ -216,13 +228,10 @@ def update_lesson_evaluation(
     level_reasoning: str,
 ) -> None:
     """Update an existing lesson log with refined AI evaluation."""
-    init_db()
-    normalized_areas = [
-        a.strip().lower().replace(" ", "-") for a in weak_areas if a and a.strip()
-    ]
+    normalized_areas = _normalize_areas(weak_areas)
     now = datetime.now(timezone.utc).isoformat()
-    with _get_connection() as conn:
-        conn.execute(
+    with _transaction(write=True) as conn:
+        cursor = conn.execute(
             """
             UPDATE lesson_logs
             SET score = ?, went_well = ?, needs_work = ?, weak_areas = ?,
@@ -243,16 +252,26 @@ def update_lesson_evaluation(
                 row_id,
             ),
         )
-        if estimated_cefr:
+        if cursor.rowcount and estimated_cefr:
             conn.execute(
                 """
                 UPDATE user_profile
                 SET estimated_level = ?, estimated_subscore = ?, level_reasoning = ?, updated_at = ?
-                WHERE id = 1
+                WHERE id = 1 AND NOT EXISTS (
+                    SELECT 1 FROM lesson_logs WHERE id > ? AND estimated_cefr <> ''
+                )
                 """,
-                (estimated_cefr, int(cefr_score_0_100 or 25), level_reasoning, now),
+                (estimated_cefr, int(cefr_score_0_100 or 0), level_reasoning, now, row_id),
             )
-        conn.commit()
+
+
+def _read_list(value: str) -> list:
+    """Keep the rest of the history readable if a legacy feedback field is malformed."""
+    try:
+        parsed = json.loads(value or "[]")
+    except (ValueError, TypeError):
+        return []
+    return parsed if isinstance(parsed, list) else []
 
 
 def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
@@ -270,9 +289,9 @@ def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "estimated_cefr": row["estimated_cefr"] if "estimated_cefr" in keys else "",
         "cefr_score_0_100": row["cefr_score_0_100"] if "cefr_score_0_100" in keys else 0,
         "level_reasoning": row["level_reasoning"] if "level_reasoning" in keys else "",
-        "went_well": json.loads(row["went_well"] or "[]"),
-        "needs_work": json.loads(row["needs_work"] or "[]"),
-        "weak_areas": json.loads(row["weak_areas"] or "[]"),
+        "went_well": _read_list(row["went_well"]),
+        "needs_work": _read_list(row["needs_work"]),
+        "weak_areas": _normalize_areas(_read_list(row["weak_areas"])),
         "homework": row["homework"] or "",
         "summary_note": row["summary_note"] or "",
         "transcript_summary": row["transcript_summary"] or "",
@@ -280,10 +299,18 @@ def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
+def get_session_report(session_id: str) -> Dict[str, Any] | None:
+    """Avoid a second AI request when retrying a completed session."""
+    with _transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM lesson_logs WHERE session_id = ?", (session_id.strip(),)
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
 def get_lesson_history(limit: int = 50) -> List[Dict[str, Any]]:
     """Return recent lesson logs ordered newest first."""
-    init_db()
-    with _get_connection() as conn:
+    with _transaction() as conn:
         rows = conn.execute(
             "SELECT * FROM lesson_logs ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
@@ -292,13 +319,11 @@ def get_lesson_history(limit: int = 50) -> List[Dict[str, Any]]:
 
 def set_current_level(level: str) -> None:
     """Update user's selected CEFR level."""
-    init_db()
-    with _get_connection() as conn:
+    with _transaction(write=True) as conn:
         conn.execute(
             "UPDATE user_profile SET current_level = ?, updated_at = ? WHERE id = 1",
             (level, datetime.now(timezone.utc).isoformat()),
         )
-        conn.commit()
 
 
 def _format_needs_work_item(item: Any) -> str:
@@ -314,65 +339,53 @@ def _format_needs_work_item(item: Any) -> str:
 
 def get_learning_profile() -> Dict[str, Any]:
     """Aggregate student progress, AI-estimated CEFR level, and recurring difficulties."""
-    init_db()
-    with _get_connection() as conn:
+    with _transaction() as conn:
         profile_row = conn.execute(
             "SELECT current_level, estimated_level, estimated_subscore, level_reasoning, native_language FROM user_profile WHERE id = 1"
         ).fetchone()
+        # Progress is cumulative. Only the adaptive feedback uses a rolling window.
+        counts = conn.execute(
+            "SELECT level, COUNT(*) AS n, SUM(score) AS points FROM lesson_logs GROUP BY level"
+        ).fetchall()
+        completed_ids = [
+            row["lesson_id"] for row in conn.execute(
+                "SELECT DISTINCT lesson_id FROM lesson_logs ORDER BY lesson_id"
+            )
+        ]
+        history = conn.execute(
+            "SELECT weak_areas, went_well, needs_work, homework FROM lesson_logs ORDER BY id DESC LIMIT 100"
+        ).fetchall()
     current_level = profile_row["current_level"] if profile_row else "A2"
     estimated_level = profile_row["estimated_level"] if profile_row else "A2"
     estimated_subscore = profile_row["estimated_subscore"] if profile_row else 25
     level_reasoning = profile_row["level_reasoning"] if profile_row else ""
 
-    history = get_lesson_history(limit=100)
-    if not history:
-        return {
-            "current_level": current_level,
-            "estimated_level": estimated_level,
-            "estimated_subscore": estimated_subscore,
-            "level_reasoning": level_reasoning,
-            "total_lessons": 0,
-            "completed_lesson_ids": [],
-            "average_score": 0,
-            "level_stats": {},
-            "top_weak_areas": [],
-            "recent_needs_work": [],
-            "detailed_mistakes": [],
-            "recent_went_well": [],
-            "recent_homework": "",
-        }
-
     weak_counter: Counter = Counter()
-    level_scores: Dict[str, List[int]] = {}
-    completed_ids = set()
     recent_needs_work: List[str] = []
     detailed_mistakes: List[Dict[str, Any]] = []
     recent_went_well: List[str] = []
-    recent_homework = history[0].get("homework", "") if history else ""
+    recent_homework = (history[0]["homework"] or "") if history else ""
 
     for idx, entry in enumerate(history):
-        completed_ids.add(entry["lesson_id"])
-        lvl = entry["level"]
-        level_scores.setdefault(lvl, []).append(entry["score"])
-        for area in entry["weak_areas"]:
-            weak_counter[area] += 1
+        weak_counter.update(_normalize_areas(_read_list(entry["weak_areas"])))
         if idx < 5:
-            for nw in entry["needs_work"][:3]:
+            for nw in _read_list(entry["needs_work"])[:3]:
                 recent_needs_work.append(_format_needs_work_item(nw))
                 if isinstance(nw, dict):
                     detailed_mistakes.append(nw)
-            for ww in entry["went_well"][:2]:
+            for ww in _read_list(entry["went_well"])[:2]:
                 recent_went_well.append(str(ww))
 
+    total_lessons = sum(row["n"] for row in counts)
+    total_points = sum(row["points"] for row in counts)
     level_stats = {
-        lvl: {
-            "count": len(scores),
-            "avg_score": round(sum(scores) / len(scores), 2),
+        row["level"]: {
+            "count": row["n"],
+            "avg_score": round(row["points"] / row["n"], 2),
         }
-        for lvl, scores in level_scores.items()
+        for row in counts
     }
 
-    all_scores = [e["score"] for e in history]
     top_weak_areas = [
         {"area": area, "count": count}
         for area, count in weak_counter.most_common(8)
@@ -383,9 +396,9 @@ def get_learning_profile() -> Dict[str, Any]:
         "estimated_level": estimated_level,
         "estimated_subscore": estimated_subscore,
         "level_reasoning": level_reasoning,
-        "total_lessons": len(history),
-        "completed_lesson_ids": sorted(completed_ids),
-        "average_score": round(sum(all_scores) / len(all_scores), 2),
+        "total_lessons": total_lessons,
+        "completed_lesson_ids": completed_ids,
+        "average_score": round(total_points / total_lessons, 2) if total_lessons else 0,
         "level_stats": level_stats,
         "top_weak_areas": top_weak_areas,
         "recent_needs_work": recent_needs_work[:6],
@@ -420,31 +433,36 @@ def get_all_mistakes_and_weak_areas(limit_lessons: int = 50) -> Dict[str, Any]:
     }
 
 
+def _card_text(value: Any, default: str = "") -> str:
+    return (value.strip() or default) if isinstance(value, str) else default
+
+
+def _card_key(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
 def add_flashcards(cards: List[Dict[str, Any]], source_lesson_id: str = "") -> List[Dict[str, Any]]:
     """Insert new AI-generated flashcards, avoiding duplicate fronts or duplicate answers."""
-    init_db()
     now = datetime.now(timezone.utc).isoformat()
     inserted = []
 
-    with _get_connection() as conn:
+    with _transaction(write=True) as conn:
         rows = conn.execute("SELECT front, back_answer FROM flashcards").fetchall()
-        existing_fronts = {row["front"].strip().lower() for row in rows}
-        existing_answers = {row["back_answer"].strip().lower() for row in rows}
+        existing_fronts = {_card_key(row["front"]) for row in rows}
+        existing_answers = {_card_key(row["back_answer"]) for row in rows}
         for c in cards:
-            front = (c.get("front") or "").strip()
-            back_answer = (c.get("back_answer") or "").strip()
-            if (
-                not front
-                or not back_answer
-                or front.lower() in existing_fronts
-                or back_answer.lower() in existing_answers
-            ):
+            if not isinstance(c, dict):
                 continue
-            existing_fronts.add(front.lower())
-            existing_answers.add(back_answer.lower())
-            weak_area = (c.get("weak_area") or "general").strip().lower().replace(" ", "-")
-            category = (c.get("category") or "Grammar").strip()
-            back_explanation = (c.get("back_explanation") or "").strip()
+            front = _card_text(c.get("front"))
+            back_answer = _card_text(c.get("back_answer"))
+            front_key, answer_key = _card_key(front), _card_key(back_answer)
+            if not front or not back_answer or front_key in existing_fronts or answer_key in existing_answers:
+                continue
+            existing_fronts.add(front_key)
+            existing_answers.add(answer_key)
+            weak_area = _card_text(c.get("weak_area"), "general").lower().replace(" ", "-")
+            category = _card_text(c.get("category"), "Grammar")
+            back_explanation = _card_text(c.get("back_explanation"))
             cursor = conn.execute(
                 """
                 INSERT INTO flashcards (
@@ -463,15 +481,28 @@ def add_flashcards(cards: List[Dict[str, Any]], source_lesson_id: str = "") -> L
                 "weak_area": weak_area,
                 "category": category,
             })
-        conn.commit()
     return inserted
+
+
+def _review_intervals(row: sqlite3.Row) -> Dict[str, int]:
+    """Return the SM-2 delays in seconds, shared by the preview and the actual review."""
+    if row["repetitions"] == 0:
+        days = {"hard": 1, "good": 1, "easy": 4}
+    elif row["repetitions"] == 1:
+        days = {"hard": 3, "good": 6, "easy": 6}
+    else:
+        base = row["interval_days"] * row["ease_factor"]
+        days = {
+            rating: max(1, round(base * multiplier))
+            for rating, multiplier in (("hard", 0.8), ("good", 1.0), ("easy", 1.3))
+        }
+    return {"again": 60, **{rating: interval * 86400 for rating, interval in days.items()}}
 
 
 def get_due_flashcards(limit: int = 30) -> Dict[str, Any]:
     """Return flashcards due for spaced-repetition review plus overall stats."""
-    init_db()
     now = datetime.now(timezone.utc).isoformat()
-    with _get_connection() as conn:
+    with _transaction() as conn:
         due_rows = conn.execute(
             """
             SELECT * FROM flashcards
@@ -481,53 +512,47 @@ def get_due_flashcards(limit: int = 30) -> Dict[str, Any]:
             """,
             (now, limit),
         ).fetchall()
-        total_count = conn.execute("SELECT COUNT(*) AS cnt FROM flashcards").fetchone()["cnt"]
-        due_count = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM flashcards WHERE next_review_at <= ?", (now,)
-        ).fetchone()["cnt"]
-        mastered_count = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM flashcards WHERE interval_days >= 7"
-        ).fetchone()["cnt"]
+        stats = conn.execute(
+            """
+            SELECT COUNT(*) AS total_cards,
+                   COUNT(CASE WHEN next_review_at <= ? THEN 1 END) AS due_count,
+                   COUNT(CASE WHEN interval_days >= 7 THEN 1 END) AS mastered_count,
+                   MIN(CASE WHEN next_review_at > ? THEN next_review_at END) AS next_review_at
+            FROM flashcards
+            """,
+            (now, now),
+        ).fetchone()
 
     return {
-        "due_cards": [dict(r) for r in due_rows],
-        "total_cards": total_count,
-        "due_count": due_count,
-        "mastered_count": mastered_count,
+        **dict(stats),
+        "due_cards": [dict(row, review_intervals=_review_intervals(row)) for row in due_rows],
     }
 
 
 def review_flashcard(card_id: int, rating: str) -> Dict[str, Any]:
     """Apply Anki-style SM-2 spaced repetition update to a flashcard."""
-    init_db()
     quality_map = {"again": 1, "hard": 3, "good": 4, "easy": 5}
-    q = quality_map.get(rating.lower(), 4)
-    now_dt = datetime.now(timezone.utc)
+    rating = rating.lower()
+    if rating not in quality_map:
+        raise ValueError("Unknown flashcard rating")
+    q = quality_map[rating]
 
-    with _get_connection() as conn:
+    with _transaction(write=True) as conn:
+        now_dt = datetime.now(timezone.utc)
         row = conn.execute("SELECT * FROM flashcards WHERE id = ?", (card_id,)).fetchone()
         if not row:
             return {"error": "Flashcard not found"}
+        # Retried requests and simultaneous tabs must not advance the schedule twice.
+        if row["next_review_at"] > now_dt.isoformat():
+            return dict(row)
 
-        reps = row["repetitions"]
-        interval = row["interval_days"]
+        delay = _review_intervals(row)[rating]
+        next_dt = now_dt + timedelta(seconds=delay)
+        interval = delay // 86400
+        reps = 0 if q < 3 else row["repetitions"] + 1
         ef = row["ease_factor"]
-
-        if q < 3:
-            reps = 0
-            interval = 0
-            next_dt = now_dt + timedelta(minutes=1)
-        else:
-            if reps == 0:
-                interval = 1 if q < 5 else 4
-            elif reps == 1:
-                interval = 6 if q >= 4 else 3
-            else:
-                multiplier = 1.3 if q == 5 else (1.0 if q == 4 else 0.8)
-                interval = max(1, round(interval * ef * multiplier))
-            reps += 1
+        if q >= 3:
             ef = max(1.3, ef + (0.1 - (5 - q) * (0.08 + (5 - q) * 0.02)))
-            next_dt = now_dt + timedelta(days=interval)
 
         conn.execute(
             """
@@ -538,7 +563,6 @@ def review_flashcard(card_id: int, rating: str) -> Dict[str, Any]:
             """,
             (reps, interval, round(ef, 2), next_dt.isoformat(), now_dt.isoformat(), card_id),
         )
-        conn.commit()
         updated = dict(conn.execute("SELECT * FROM flashcards WHERE id = ?", (card_id,)).fetchone())
 
     return updated

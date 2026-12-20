@@ -1,0 +1,98 @@
+.lesson-report {
+  display: grid;
+  gap: 18px;
+  margin: 0 auto;
+  max-width: 1040px;
+  padding: 16px clamp(16px, 4vw, 24px) calc(48px + env(safe-area-inset-bottom));
+  overflow-wrap: anywhere;
+}
+
+.lesson-report .glass-panel { padding: clamp(18px, 3vw, 24px); }
+.lesson-report p, .lesson-report ul { margin: 0; line-height: 1.6; font-size: .95rem; }
+.lesson-report ul { padding-left: 20px; }
+.lesson-report li::marker { color: var(--color-accent-secondary); }
+.lesson-report li + li { margin-top: 8px; }
+.lesson-report h1 { margin: 0; font-size: clamp(1.55rem, 4vw, 2rem); line-height: 1.25; }
+.lesson-report h2 { margin: 0 0 14px; font-size: 1.08rem; line-height: 1.35; }
+.lesson-report h3 { margin: 0 0 8px; color: var(--color-text-sub); font: 700 .9rem var(--font-body); }
+.lesson-report h2 svg, .report-meta strong, .report-level strong { color: var(--color-accent-secondary); }
+.lesson-report svg { flex: none; }
+
+.lesson-report button, .lesson-report h2, .report-meta strong, .report-rating {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.lesson-report button { min-height: 44px; justify-content: center; }
+.lesson-report .report-back {
+  justify-self: start;
+  padding: 0;
+  background: none;
+  color: var(--color-text-sub);
+  font-weight: 600;
+  font-size: .9rem;
+}
+.report-back svg { transform: rotate(180deg); }
+.report-back:hover { color: var(--color-accent-secondary); }
+
+.report-meta, .report-title, .report-level, .report-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+}
+.report-meta { color: var(--color-text-muted); font-size: .87rem; }
+.report-title { justify-content: space-between; margin: 10px 0; }
+.report-title h1 { flex: 1 1 400px; }
+.report-rating { font-size: .95rem; }
+.report-rating svg { color: var(--color-warning); fill: currentColor; }
+.report-header p { max-width: 75ch; }
+.report-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(290px, 1fr);
+  gap: 18px;
+}
+.report-column { display: grid; gap: 18px; align-content: start; min-width: 0; }
+.report-level { gap: 10px; margin-bottom: 8px; color: var(--color-text-sub); }
+.report-level strong { font-size: 1.28rem; }
+.report-actions { display: grid; gap: 12px; }
+.report-actions h2 { margin: 0; }
+.report-tags { gap: 6px; margin-bottom: 4px; }
+.report-tags span {
+  border-radius: var(--radius-full);
+  padding: 4px 10px;
+  background: var(--color-surface-elevated);
+  color: var(--color-text-sub);
+  font-size: .8rem;
+  font-weight: 600;
+}
+
+.lesson-report article + article { border-top: var(--glass-border); padding-top: 18px; margin-top: 18px; }
+.report-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.report-pair > div {
+  padding: 12px 14px;
+  background: var(--color-surface-elevated);
+  border-radius: var(--radius-md);
+}
+.report-pair strong {
+  display: block;
+  font-size: .78rem;
+  color: var(--color-text-sub);
+  margin-bottom: 5px;
+}
+.report-pair .report-natural { background: var(--color-success-bg); font-weight: 600; }
+.report-natural strong { color: var(--color-accent-secondary); }
+.lesson-report summary { cursor: pointer; font-weight: 700; }
+.lesson-report summary:focus-visible { outline: 2px solid var(--color-accent-secondary); outline-offset: 4px; }
+.lesson-report .report-transcript { white-space: pre-wrap; margin-top: 14px; }
+
+@media (max-width: 760px) {
+  .report-grid { grid-template-columns: minmax(0, 1fr); }
+  .lesson-report, .report-grid, .report-column { gap: 12px; }
+  .lesson-report { padding-top: 6px; }
+}

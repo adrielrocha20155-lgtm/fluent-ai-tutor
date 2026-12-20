@@ -19,6 +19,24 @@
  * Handles media capture, processing, and playback
  */
 
+async function loadProcessor(context, filename) {
+  if (!context.audioWorklet) {
+    throw new Error(
+      "AudioWorklet is not supported. Please use a secure context (HTTPS/localhost) or a modern browser."
+    );
+  }
+  await Promise.all([
+    context.audioWorklet.addModule(`/audio-processors/${filename}.worklet.js`),
+    context.state === "suspended" && context.resume(),
+  ]);
+}
+
+function closeContext(context) {
+  if (context && context.state !== "closed") {
+    context.close().catch((error) => console.warn("Audio context cleanup failed", error));
+  }
+}
+
 /**
  * Audio Streamer - Captures and streams microphone audio
  */
@@ -28,6 +46,9 @@ export class AudioStreamer {
     this.audioContext = null;
     this.audioWorklet = null;
     this.mediaStream = null;
+    this.source = null;
+    this.startPromise = null;
+    this.isMuted = false;
     this.isStreaming = false;
     this.sampleRate = 16000; // Gemini requires 16kHz
   }
@@ -37,6 +58,19 @@ export class AudioStreamer {
    * @param {string} deviceId - Optional device ID for specific microphone
    */
   async start(deviceId = null) {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error("Microphone access requires HTTPS or localhost and a supported browser.");
+    }
+    if (!this.startPromise) {
+      this.audioContext = new (window.AudioContext || window.webkitAudioContext)({
+        sampleRate: this.sampleRate,
+      });
+      this.startPromise = this.startCapture(this.audioContext, deviceId);
+    }
+    return this.startPromise;
+  }
+
+  async startCapture(context, deviceId) {
     try {
       // Build audio constraints
       const audioConstraints = {
@@ -52,60 +86,52 @@ export class AudioStreamer {
       }
 
       // Get microphone access
-      this.mediaStream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: audioConstraints,
       });
 
-      // Create audio context at 16kHz
-      this.audioContext = new (window.AudioContext ||
-        window.webkitAudioContext)({
-          sampleRate: this.sampleRate,
-        });
-
-      // Load the audio worklet module
-      await this.audioContext.audioWorklet.addModule(
-        "/audio-processors/capture.worklet.js"
-      );
+      // Permission may arrive after the lesson was closed or reconnected.
+      if (this.audioContext !== context) {
+        stream.getTracks().forEach((track) => track.stop());
+        return false;
+      }
+      this.mediaStream = stream;
+      this.setMuted(this.isMuted);
+      await loadProcessor(context, "capture");
+      if (this.audioContext !== context) return false;
 
       // Create the audio worklet node
       this.audioWorklet = new AudioWorkletNode(
-        this.audioContext,
-        "audio-capture-processor"
+        context,
+        "audio-capture-processor",
+        { numberOfOutputs: 0, processorOptions: { muted: this.isMuted } }
       );
 
       // Set up message handling from the worklet
-      this.isMuted = false;
       this.audioWorklet.port.onmessage = (event) => {
-        if (!this.isStreaming || this.isMuted) return;
+        if (this.audioContext !== context || !this.isStreaming || this.isMuted) return;
 
-        if (event.data.type === "audio") {
-          const inputData = event.data.data;
-          const pcmData = this.convertToPCM16(inputData);
-
-          // Send to Gemini
-          if (this.client && this.client.connected) {
-            this.client.sendAudioMessage(pcmData);
-          }
+        if (event.data.type === "audio" && this.client?.connected) {
+          this.client.sendAudioMessage(this.convertToPCM16(event.data.data));
         }
       };
 
       // Connect the audio graph
-      this.source = this.audioContext.createMediaStreamSource(
-        this.mediaStream
-      );
+      this.source = context.createMediaStreamSource(stream);
       this.source.connect(this.audioWorklet);
 
       this.isStreaming = true;
-      console.log("🎤 Audio streaming started");
       return true;
     } catch (error) {
-      console.error("Failed to start audio streaming:", error);
+      if (this.audioContext !== context) return false;
+      this.stop();
       throw error;
     }
   }
 
   setMuted(muted) {
     this.isMuted = Boolean(muted);
+    this.audioWorklet?.port.postMessage({ muted: this.isMuted });
     if (this.mediaStream) {
       this.mediaStream.getAudioTracks().forEach((track) => {
         track.enabled = !this.isMuted;
@@ -118,24 +144,24 @@ export class AudioStreamer {
    */
   stop() {
     this.isStreaming = false;
+    this.startPromise = null;
+    this.source?.disconnect();
+    this.source = null;
 
     if (this.audioWorklet) {
+      this.audioWorklet.port.onmessage = null;
       this.audioWorklet.disconnect();
       this.audioWorklet.port.close();
       this.audioWorklet = null;
     }
 
-    if (this.audioContext) {
-      this.audioContext.close();
-      this.audioContext = null;
-    }
+    closeContext(this.audioContext);
+    this.audioContext = null;
 
     if (this.mediaStream) {
       this.mediaStream.getTracks().forEach((track) => track.stop());
       this.mediaStream = null;
     }
-
-    console.log("🛑 Audio streaming stopped");
   }
 
   /**
@@ -418,6 +444,8 @@ export class AudioPlayer {
     this.workletNode = null;
     this.gainNode = null;
     this.isInitialized = false;
+    this.initPromise = null;
+    this.playbackId = 0;
     this.volume = 1.0;
     this.sampleRate = 24000; // Gemini outputs at 24kHz
   }
@@ -426,43 +454,40 @@ export class AudioPlayer {
    * Initialize the audio player
    */
   async init() {
-    if (this.isInitialized) return;
+    // Several audio packets can arrive while the worklet is loading.
+    if (!this.initPromise) {
+      this.audioContext = new (window.AudioContext || window.webkitAudioContext)({
+        sampleRate: this.sampleRate,
+      });
+      this.initPromise = this.initPlayback(this.audioContext);
+    }
+    return this.initPromise;
+  }
 
+  async initPlayback(context) {
     try {
-      // Create audio context at 24kHz to match Gemini
-      this.audioContext = new (window.AudioContext ||
-        window.webkitAudioContext)({
-          sampleRate: this.sampleRate,
-        });
-
-      // Load the audio worklet from external file
-      if (!this.audioContext.audioWorklet) {
-        throw new Error(
-          "AudioWorklet is not supported. Please use a secure context (HTTPS/localhost) or a modern browser."
-        );
-      }
-      await this.audioContext.audioWorklet.addModule(
-        "/audio-processors/playback.worklet.js"
-      );
+      await loadProcessor(context, "playback");
+      if (this.audioContext !== context) return;
 
       // Create worklet node
       this.workletNode = new AudioWorkletNode(
-        this.audioContext,
-        "pcm-processor"
+        context,
+        "pcm-processor",
+        { numberOfInputs: 0, outputChannelCount: [1] }
       );
 
       // Create gain node for volume control
-      this.gainNode = this.audioContext.createGain();
+      this.gainNode = context.createGain();
       this.gainNode.gain.value = this.volume;
 
       // Connect nodes
       this.workletNode.connect(this.gainNode);
-      this.gainNode.connect(this.audioContext.destination);
+      this.gainNode.connect(context.destination);
 
       this.isInitialized = true;
-      console.log("🔊 Audio player initialized");
     } catch (error) {
-      console.error("Failed to initialize audio player:", error);
+      if (this.audioContext !== context) return;
+      this.destroy();
       throw error;
     }
   }
@@ -471,14 +496,17 @@ export class AudioPlayer {
    * Play audio chunk from base64 PCM
    */
   async play(base64Audio) {
+    const playbackId = this.playbackId;
     if (!this.isInitialized) {
       await this.init();
+      if (playbackId !== this.playbackId) return;
     }
 
     try {
       // Resume audio context if suspended
       if (this.audioContext.state === "suspended") {
         await this.audioContext.resume();
+        if (playbackId !== this.playbackId) return;
       }
 
       let bytes;
@@ -493,7 +521,7 @@ export class AudioPlayer {
           bytes[i] = binaryString.charCodeAt(i);
         }
       } else {
-        console.error("Unknown audio data format:", base64Audio);
+        console.error("Unknown audio data format");
         return;
       }
 
@@ -505,9 +533,9 @@ export class AudioPlayer {
       }
 
       // Send to worklet for playback
-      this.workletNode.port.postMessage(float32Data);
+      this.workletNode.port.postMessage(float32Data, [float32Data.buffer]);
     } catch (error) {
-      console.error("Error playing audio chunk:", error);
+      if (playbackId !== this.playbackId) return;
       throw error;
     }
   }
@@ -516,6 +544,7 @@ export class AudioPlayer {
    * Interrupt current playback
    */
   interrupt() {
+    this.playbackId++;
     if (this.workletNode) {
       this.workletNode.port.postMessage("interrupt");
     }
@@ -535,10 +564,15 @@ export class AudioPlayer {
    * Clean up resources
    */
   destroy() {
-    if (this.audioContext) {
-      this.audioContext.close();
-      this.audioContext = null;
-    }
+    this.interrupt();
+    this.workletNode?.disconnect();
+    this.workletNode?.port.close();
+    this.workletNode = null;
+    this.gainNode?.disconnect();
+    this.gainNode = null;
+    closeContext(this.audioContext);
+    this.audioContext = null;
+    this.initPromise = null;
     this.isInitialized = false;
   }
 }

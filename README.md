@@ -10,11 +10,14 @@ An interactive, real-time voice English tutoring platform inspired by **Preply**
 
 ## Overview & Key Features
 
+- **Study dashboard**: Open the first unfinished lesson at your selected CEFR level, search the curriculum or start a free conversation. Use the history to revisit your latest 100 reports and practice specific corrections.
+
 - **Real-Time Voice Tutoring (Gemini Live API)**: Low-latency, full-duplex WebSocket voice coaching with native audio streaming and a collapsible live transcript.
 - **Structured CEFR Curriculum (A1 to C2)**: 60 progressive lessons organized by CEFR level (`A1`–`C2`) and module (*Grammar & Foundation*, *Functional Communication*, *Fluency & Pragmatics*), with deep coverage from A2 onward.
 - **Open Conversation / Roleplay**: Practice any custom scenario (IT job interviews, travel, technical meetings, casual chat) while keeping the structured tutor persona active.
 - **Adaptive Learning Loop & SQLite Persistence**:
-  - Every lesson generates a structured post-session report (*What You Did Well*, *"You Said" vs. "Natural Form"* comparisons, 5-minute homework, and focus tags).
+  - Completed lessons generate a structured report with strengths, corrections, five-minute homework and focus tags. Empty sessions do not change progress.
+  - If feedback is unavailable, retry in the same classroom. The transcript stays in memory until you leave. Repeated submissions of a saved session reuse its report.
   - The AI continuously updates your estimated CEFR level (`0–100`) and injects your recurring weak areas into the next lesson's system prompt.
 - **Spaced-Repetition Flashcards (Anki-Style SM-2)**:
   - Automatically generates active-recall flashcards from your real speaking mistakes stored in SQLite, scheduled with the SM-2 algorithm (*Again*, *Hard*, *Good*, *Easy*).
@@ -79,14 +82,14 @@ flowchart LR
 └── src/
     ├── style.css               # Design System (Dark/Light themes, semantics, responsive grid)
     ├── data/lessons.json       # CEFR A1–C2 curriculum (60 lessons)
-    └── components/             # Web Components (Splash, Dashboard, Classroom, Summary, Flashcards)
+    └── components/             # Web Components (Dashboard, History, Classroom, Summary, Flashcards)
 ```
 
 ---
 
 ## Prerequisites
 
-- **Node.js** v18+
+- **Node.js** 20.19+ or 22.12+ (Vite 7)
 - **Python** v3.10+
 - A **[Google AI Studio](https://aistudio.google.com/)** API key (`GEMINI_API_KEY`) **or** a Google Cloud project with Vertex AI enabled.
 
@@ -141,6 +144,18 @@ powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1
 Open **`http://localhost:5173/`** in your browser.
 
 ---
+
+## Local data and verification
+
+This app uses one learner profile. The development scripts bind the API to the local machine. Reports, transcript excerpts, progress and flashcards are stored in `data/learning.db`. To use a separate database, set `LEARNING_DB_PATH` before starting the server. Keep this file private. Existing databases are upgraded in place on startup.
+
+Run the following commands from the repository root with the Python environment activated. Tests use temporary databases, simulated audio and mocked Gemini responses. No live key is needed.
+
+```bash
+npm test
+python -m unittest discover -s tests -p "test_*.py"
+npm run build
+```
 
 ## License
 

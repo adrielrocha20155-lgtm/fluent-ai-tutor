@@ -15,202 +15,135 @@
  */
 
 class AudioVisualizer extends HTMLElement {
-    constructor() {
-        super();
-        this.active = false;
-        this.audioContext = null;
-        this.analyser = null;
-        this.source = null;
-        this.dataArray = null;
-        this.animationId = null;
-    }
+  constructor() {
+    super();
+    this.active = false;
+    this.points = new Float32Array(20);
+    this.motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    this.resizeObserver = new ResizeObserver(([entry]) => this.resize(entry.contentRect));
+    this.animate = this.animate.bind(this);
+    this.refresh = this.refresh.bind(this);
+  }
 
-    connectedCallback() {
-        this.style.display = 'block';
-        this.style.width = '100%';
-        this.style.height = '100%'; // Allow height to be controlled by parent or CSS
-
-        this.innerHTML = `
-      <canvas style="width: 100%; height: 100%; display: block;"></canvas>
+  connectedCallback() {
+    this.style.display = 'block';
+    this.style.width = '100%';
+    this.style.height = '100%';
+    this.innerHTML = `
+      <canvas aria-hidden="true"
+        style="width:100%;height:100%;display:block;color:var(--color-accent-secondary)"></canvas>
     `;
-        this.canvas = this.querySelector('canvas');
-        this.ctx = this.canvas.getContext('2d');
+    this.canvas = this.querySelector('canvas');
+    this.ctx = this.canvas.getContext('2d');
+    this.motion.addEventListener('change', this.refresh);
+    this.color = getComputedStyle(this.canvas).color;
+    this.themeObserver = new MutationObserver(() => {
+      this.color = getComputedStyle(this.canvas).color;
+      this.draw();
+    });
+    this.themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    this.resizeObserver.observe(this);
+    this.resize(this.getBoundingClientRect());
+  }
 
-        // Handle resizing
-        this.resizeObserver = new ResizeObserver(() => this.resize());
-        this.resizeObserver.observe(this);
+  disconnectedCallback() {
+    this.themeObserver.disconnect();
+    this.resizeObserver.disconnect();
+    this.motion.removeEventListener('change', this.refresh);
+    this.disconnect();
+  }
 
-        window.addEventListener('resize', () => this.resize());
-        this.resize();
-        this.drawIdle();
+  resize({ width, height }) {
+    this.pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    this.canvas.width = Math.round(width * this.pixelRatio);
+    this.canvas.height = Math.round(height * this.pixelRatio);
+    this.refresh();
+  }
+
+  connect(audioContext, sourceNode) {
+    this.disconnect();
+    try {
+      this.analyser = audioContext.createAnalyser();
+      this.analyser.fftSize = 512;
+      this.dataArray = new Uint8Array(this.analyser.fftSize);
+      this.source = sourceNode;
+      this.source.connect(this.analyser);
+      this.setActive(true);
+    } catch (error) {
+      this.disconnect();
+      console.warn('Could not display audio waveform:', error.name);
     }
+  }
 
-    disconnectedCallback() {
-        if (this.resizeObserver) this.resizeObserver.disconnect();
-        this.disconnect();
+  disconnect() {
+    this.setActive(false);
+    if (this.source && this.analyser) {
+      try {
+        // Leave all other destinations of the source (including playback) intact.
+        this.source.disconnect(this.analyser);
+      } catch {
+        // The source may already have been disconnected by the audio session.
+      }
     }
+    this.source = null;
+    this.analyser = null;
+    this.dataArray = null;
+  }
 
-    resize() {
-        const rect = this.getBoundingClientRect();
-        this.canvas.width = rect.width;
-        this.canvas.height = rect.height;
-        if (!this.active) this.drawIdle();
+  setActive(isActive) {
+    const active = Boolean(isActive && this.analyser);
+    if (this.active === active) return;
+    this.active = active;
+    this.refresh();
+  }
+
+  refresh() {
+    cancelAnimationFrame(this.animationId);
+    this.animationId = null;
+    this.points.fill(0);
+    if (!this.isConnected || !this.ctx || !this.canvas.width || !this.canvas.height) return;
+    this.draw();
+    if (this.active && !this.motion.matches) {
+      this.animationId = requestAnimationFrame(this.animate);
     }
+  }
 
-    /**
-     * Connect an audio source to this visualizer
-     * @param {AudioContext} audioContext 
-     * @param {AudioNode} sourceNode 
-     */
-    connect(audioContext, sourceNode) {
-        if (this.analyser) {
-            this.disconnect();
-        }
-
-        try {
-            this.audioContext = audioContext;
-            this.analyser = this.audioContext.createAnalyser();
-            this.analyser.fftSize = 2048;
-
-            this.source = sourceNode;
-            this.source.connect(this.analyser);
-
-            const bufferLength = this.analyser.frequencyBinCount;
-            this.dataArray = new Uint8Array(bufferLength);
-
-            this.active = true;
-            this.animate();
-        } catch (err) {
-            console.error('Error connecting visualizer:', err);
-        }
+  animate(time) {
+    this.animationId = requestAnimationFrame(this.animate);
+    if (time - this.lastFrame < 1000 / 30) return;
+    this.lastFrame = time;
+    this.analyser.getByteTimeDomainData(this.dataArray);
+    const end = this.points.length - 1;
+    // Taper the waveform at both edges and keep loud sounds inside the meter.
+    for (let i = 1; i < end; i++) {
+      const fraction = i / end;
+      const sample = this.dataArray[Math.floor(fraction * this.dataArray.length)];
+      const amplitude = Math.max(-1, Math.min(1, (sample - 128) / 13));
+      const target = Math.sin(fraction * Math.PI) * amplitude;
+      this.points[i] += (target - this.points[i]) * 0.45;
     }
+    this.draw();
+  }
 
-    disconnect() {
-        this.active = false;
-        if (this.animationId) {
-            cancelAnimationFrame(this.animationId);
-            this.animationId = null;
-        }
-        if (this.source && this.analyser) {
-            // Be careful not to disconnect source from other destinations if fan-out is used
-            // But here we only connected source->analyser, so we can disconnect source->dest?
-            // Actually source.disconnect() disconnects ALL outputs. That's bad.
-            // We should only disconnect source -> analyser.
-            try {
-                this.source.disconnect(this.analyser);
-            } catch (e) {
-                // Ignore if already disconnected
-            }
-        }
-        this.analyser = null;
-        this.source = null;
-        this.audioContext = null;
-        this.drawIdle();
+  draw() {
+    const { width, height } = this.canvas;
+    const { ctx, points } = this;
+    const step = width / (points.length - 1);
+    ctx.clearRect(0, 0, width, height);
+    ctx.strokeStyle = this.color;
+    ctx.lineWidth = 2 * this.pixelRatio;
+    ctx.globalAlpha = this.active && !this.motion.matches ? 1 : 0.35;
+    ctx.beginPath();
+    ctx.moveTo(0, height / 2);
+    let previous = height / 2;
+    for (let i = 1; i < points.length; i++) {
+      const y = height * (0.5 + points[i] * 0.45);
+      ctx.quadraticCurveTo((i - 1) * step, previous, (i - 0.5) * step, (previous + y) / 2);
+      previous = y;
     }
-
-    setActive(isActive) {
-        // Legacy support or external control to pause rendering
-        // connect/disconnect manages active state now mostly
-        this.active = isActive;
-        if (!this.active) {
-            this.drawIdle();
-        } else {
-            if (this.analyser) this.animate();
-        }
-    }
-
-    drawIdle() {
-        const { width, height } = this.canvas;
-        this.ctx.clearRect(0, 0, width, height);
-
-        // Draw a simple straight line in the center when idle
-        this.ctx.beginPath();
-        this.ctx.moveTo(0, height / 2);
-        this.ctx.lineTo(width, height / 2);
-        this.ctx.strokeStyle = '#5c6b48'; // Primary accent color
-        this.ctx.lineWidth = 2;
-        this.ctx.globalAlpha = 0.3;
-        this.ctx.stroke();
-        this.ctx.globalAlpha = 1.0;
-    }
-
-    animate() {
-        if (!this.active || !this.analyser) return;
-
-        this.animationId = requestAnimationFrame(() => this.animate());
-
-        this.analyser.getByteTimeDomainData(this.dataArray);
-
-        const width = this.canvas.width;
-        const height = this.canvas.height;
-        const ctx = this.ctx;
-
-        ctx.clearRect(0, 0, width, height);
-
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = '#5c6b48'; // Primary accent color
-        ctx.beginPath();
-
-        // Configuration for "Guitar String" effect
-        const pointsCount = 20; // Number of control points (lower = smoother curve)
-        const lerpFactor = 0.3; // Smoothing factor (higher = faster response)
-        const amplitudeScale = 10.0; // Scale up the vibration significantly
-
-        // Initialize points array if not exists
-        if (!this.points || this.points.length !== pointsCount) {
-            this.points = new Array(pointsCount).fill(0);
-        }
-
-        const sliceWidth = width / (pointsCount - 1);
-
-        // Calculate target positions based on audio data
-        // We skip through the buffer to get 'pointsCount' samples
-        const bufferStep = Math.floor(this.dataArray.length / pointsCount);
-
-        for (let i = 0; i < pointsCount; i++) {
-            // Get raw audio value (0-255)
-            const audioIndex = Math.min(i * bufferStep, this.dataArray.length - 1);
-            let val = (this.dataArray[audioIndex] / 128.0) - 1.0; // Range -1 to 1
-
-            // Apply specific "Guitar String" windowing: 
-            // Fixed at ends (i=0, i=max), max in middle.
-            // Using a simple sine half-wave.
-            const normalization = i / (pointsCount - 1); // 0 to 1
-            const window = Math.sin(normalization * Math.PI); // 0 -> 1 -> 0
-
-            // Target Y offset from center
-            const targetY = val * (height * 0.4) * amplitudeScale * window;
-
-            // Apply LERP smoothing to reduce jitter
-            this.points[i] += (targetY - this.points[i]) * lerpFactor;
-        }
-
-        // Draw the curve
-        // Start at left center (fixed)
-        ctx.moveTo(0, height / 2);
-
-        // We use quadratic curves between midpoints for extra smoothness
-        for (let i = 0; i < pointsCount; i++) {
-            const x = i * sliceWidth;
-            const y = (height / 2) + this.points[i];
-
-            // Use Quadratic curves for fluid line
-            if (i === 0) {
-                ctx.moveTo(x, y);
-            } else {
-                const prevX = (i - 1) * sliceWidth;
-                const prevY = (height / 2) + this.points[i - 1];
-                const cx = (prevX + x) / 2;
-                const cy = (prevY + y) / 2;
-                ctx.quadraticCurveTo(prevX, prevY, cx, cy);
-            }
-        }
-
-        // Ensure we connect to the very end
-        ctx.lineTo(width, height / 2);
-
-        ctx.stroke();
-    }
+    ctx.lineTo(width, height / 2);
+    ctx.stroke();
+  }
 }
 
 customElements.define('audio-visualizer', AudioVisualizer);

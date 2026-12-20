@@ -22,19 +22,21 @@ class PCMProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.audioQueue = [];
+    this.readOffset = 0;
 
     this.port.onmessage = (event) => {
       if (event.data === "interrupt") {
         // Clear the queue on interrupt
-        this.audioQueue = [];
-      } else if (event.data instanceof Float32Array) {
+        this.audioQueue.length = 0;
+        this.readOffset = 0;
+      } else if (event.data instanceof Float32Array && event.data.length > 0) {
         // Add audio data to the queue
         this.audioQueue.push(event.data);
       }
     };
   }
 
-  process(inputs, outputs, parameters) {
+  process(inputs, outputs) {
     const output = outputs[0];
     if (output.length === 0) return true;
 
@@ -45,32 +47,23 @@ class PCMProcessor extends AudioWorkletProcessor {
     while (outputIndex < channel.length && this.audioQueue.length > 0) {
       const currentBuffer = this.audioQueue[0];
 
-      if (!currentBuffer || currentBuffer.length === 0) {
-        this.audioQueue.shift();
-        continue;
-      }
-
       const remainingOutput = channel.length - outputIndex;
-      const remainingBuffer = currentBuffer.length;
+      const remainingBuffer = currentBuffer.length - this.readOffset;
       const copyLength = Math.min(remainingOutput, remainingBuffer);
 
-      // Copy audio data to output
+      // Advance a cursor, avoiding a copy of the remaining audio every render.
       for (let i = 0; i < copyLength; i++) {
-        channel[outputIndex++] = currentBuffer[i];
+        channel[outputIndex++] = currentBuffer[this.readOffset++];
       }
 
-      // Update or remove the current buffer
-      if (copyLength < remainingBuffer) {
-        this.audioQueue[0] = currentBuffer.slice(copyLength);
-      } else {
+      if (this.readOffset === currentBuffer.length) {
         this.audioQueue.shift();
+        this.readOffset = 0;
       }
     }
 
     // Fill remaining output with silence
-    while (outputIndex < channel.length) {
-      channel[outputIndex++] = 0;
-    }
+    channel.fill(0, outputIndex);
 
     return true;
   }

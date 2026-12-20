@@ -19,14 +19,21 @@
  */
 
 class AudioCaptureProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.bufferSize = 4096;
+    // 40 ms of 16 kHz mono audio, keeping the first syllable responsive.
+    this.bufferSize = 640;
     this.buffer = new Float32Array(this.bufferSize);
     this.bufferIndex = 0;
+    this.muted = options?.processorOptions?.muted ?? false;
+    this.port.onmessage = ({ data }) => {
+      this.muted = data.muted;
+      this.bufferIndex = 0;
+    };
   }
 
-  process(inputs, outputs, parameters) {
+  process(inputs) {
+    if (this.muted) return true;
     const input = inputs[0];
 
     if (input && input.length > 0) {
@@ -38,13 +45,8 @@ class AudioCaptureProcessor extends AudioWorkletProcessor {
 
         // When buffer is full, send it to main thread
         if (this.bufferIndex >= this.bufferSize) {
-          // Send the buffered audio to the main thread
-          this.port.postMessage({
-            type: "audio",
-            data: this.buffer.slice(),
-          });
-
-          // Reset buffer
+          this.port.postMessage({ type: "audio", data: this.buffer }, [this.buffer.buffer]);
+          this.buffer = new Float32Array(this.bufferSize);
           this.bufferIndex = 0;
         }
       }

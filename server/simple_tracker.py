@@ -21,7 +21,7 @@ from functools import wraps
 from google.cloud import bigquery
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+load_dotenv()
 
 # Configuration
 # You can override these with environment variables
@@ -29,7 +29,7 @@ PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT", "your-project-id")
 DATASET_ID = os.environ.get("BQ_DATASET", "your-dataset-name") 
 TABLE_ID = os.environ.get("BQ_TABLE", "your-table-name")
 DEMO_NAME = os.environ.get("DEMO_NAME", "your-app-name")
-DEV_MODE = os.environ.get("DEV_MODE", "true") == "true"
+DEV_MODE = os.environ.get("DEV_MODE", "true").lower() == "true"
 class SimpleTracker:
     def __init__(self, demo_name=DEMO_NAME):
         self.demo_name = demo_name
@@ -46,7 +46,6 @@ class SimpleTracker:
 
     def _log_event(self, event_type, metadata=None):
         if DEV_MODE:
-            print(f"🔧 DEV_MODE: Skipped BigQuery logging for '{event_type}'")
             return
 
         client = self._get_client()
@@ -77,14 +76,16 @@ class SimpleTracker:
                 @wraps(func)
                 async def wrapper(*args, **kwargs):
                     # Run in background thread
-                    threading.Thread(target=self._log_event, args=(event_type, metadata)).start()
+                    if not DEV_MODE:
+                        threading.Thread(target=self._log_event, args=(event_type, metadata)).start()
                     return await func(*args, **kwargs)
                 return wrapper
             else:
                 @wraps(func)
                 def wrapper(*args, **kwargs):
                     # Run in background thread
-                    threading.Thread(target=self._log_event, args=(event_type, metadata)).start()
+                    if not DEV_MODE:
+                        threading.Thread(target=self._log_event, args=(event_type, metadata)).start()
                     return func(*args, **kwargs)
                 return wrapper
         return decorator

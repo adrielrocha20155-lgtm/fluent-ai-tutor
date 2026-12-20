@@ -12,23 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import aclosing, asynccontextmanager
 import base64
 import asyncio
+import io
 import json
 import os
 import logging
 import time
 import uuid
-import requests
-from typing import Dict, Optional, List, Any
+import wave
+from typing import Dict, Optional, List, Any, Literal
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException, Depends
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException, Query
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from dotenv import load_dotenv
+
+load_dotenv()
+
+from server.feedback import CARD_LIST, REPORT, CefrLevel, Correction, evaluation_prompt, generate_json
 from server.recaptcha_validator import RecaptchaValidator
 from server.gemini_live import GeminiLive
 from server.fingerprint import generate_fingerprint
@@ -38,6 +43,7 @@ from server.db import (
     init_db,
     log_lesson,
     get_lesson_history,
+    get_session_report,
     get_learning_profile,
     set_current_level,
     add_flashcards,
@@ -49,13 +55,9 @@ from server.db import (
 
 # Rate Limiting
 from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 
 import redis
-
-# Load environment variables
-load_dotenv(override=True)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -73,10 +75,22 @@ RECAPTCHA_SCORE_THRESHOLD = float(os.getenv("RECAPTCHA_SCORE_THRESHOLD", "0.5"))
 REDIS_URL = os.getenv("REDIS_URL")
 GLOBAL_RATE_LIMIT = os.getenv("GLOBAL_RATE_LIMIT", "1000 per hour")
 PER_USER_RATE_LIMIT = os.getenv("PER_USER_RATE_LIMIT", "2 per minute")
-DEV_MODE = os.getenv("DEV_MODE", "true") == "true"
+DEV_MODE = os.getenv("DEV_MODE", "true").lower() == "true"
 
-# Initialize FastAPI
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await asyncio.to_thread(init_db)
+    logger.info("SQLite learning database initialized")
+    if REDIS_URL and not DEV_MODE:
+        try:
+            with redis.from_url(REDIS_URL) as client:
+                await asyncio.to_thread(client.ping)
+        except redis.RedisError as exc:
+            logger.warning("Redis connection failed (%s)", type(exc).__name__)
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 # Initialize Recaptcha Validator
 recaptcha_validator = RecaptchaValidator(
@@ -94,7 +108,7 @@ def get_global_key(request: Request):
 # Initialize Rate Limiter
 if DEV_MODE:
     logger.info("🔧 DEV_MODE enabled: Rate limiting disabled (using memory storage)")
-    limiter = Limiter(key_func=get_global_key) # Defaults to memory
+    limiter = Limiter(key_func=get_global_key, enabled=False)
 elif not REDIS_URL:
     logger.warning("⚠️ REDIS_URL not set: Using memory storage for rate limiting (not suitable for multi-instance)")
     limiter = Limiter(key_func=get_fingerprint_key)
@@ -104,34 +118,7 @@ else:
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-@app.on_event("startup")
-async def startup_event():
-    """Initialize SQLite DB and test Redis connection on startup."""
-    init_db()
-    logger.info("✅ SQLite learning database initialized")
-    if REDIS_URL and not DEV_MODE:
-        try:
-            logger.info(f"Testing Redis connection to: {REDIS_URL.split('@')[-1] if '@' in REDIS_URL else REDIS_URL}")
-            
-            r = redis.from_url(REDIS_URL)
-            r.ping()
-            logger.info("✅ Redis connection successful")
-        except Exception as e:
-            logger.error(f"❌ Redis connection failed: {e}")
-            logger.error("Ensure Cloud Run is configured with a VPC Connector if using a private IP.")
-
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Serve static files
-# app.mount("/static", StaticFiles(directory="frontend"), name="static")
-
+# The frontend uses the same origin (Vite proxies /api and /ws in development).
 # Mount assets and other static directories from dist
 if os.path.exists("dist/assets"):
     app.mount("/assets", StaticFiles(directory="dist/assets"), name="assets")
@@ -140,6 +127,21 @@ if os.path.exists("dist/audio-processors"):
 # In-memory storage for valid session tokens (Token -> Timestamp)
 valid_tokens: Dict[str, float] = {}
 TOKEN_EXPIRY_SECONDS = 30
+
+# Bounded per-session PCM16 audio buffers so post-lesson evaluation hears original speech
+session_audio_buffers: Dict[str, bytearray] = {}
+MAX_AUDIO_BYTES_PER_SESSION = 16000 * 2 * 600  # 10 minutes of 16kHz mono PCM16
+MAX_AUDIO_SESSIONS = 10
+
+
+def _pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
 
 def cleanup_tokens():
     """Remove expired tokens."""
@@ -156,56 +158,60 @@ async def get_status():
         missing.append("recaptcha")
     if not REDIS_URL:
         missing.append("redis")
-    
+
     mode = "simple" if missing else "production"
-    
+
     return {
         "mode": mode,
-        "missing": missing
+        "missing": missing,
+        "recaptcha_site_key": RECAPTCHA_SITE_KEY if not DEV_MODE else None,
     }
 
-class LessonLogPayload(BaseModel):
-    lesson_id: str
-    level: str
-    title: str
-    topic: str = ""
-    grammar_focus: str = ""
-    mode: str = "preply_tutor"
-    score: int = Field(ge=1, le=5)
-    estimated_cefr: str = ""
-    cefr_score_0_100: int = 0
-    level_reasoning: str = ""
-    went_well: List[str] = Field(default_factory=list)
-    needs_work: List[Any] = Field(default_factory=list)
-    weak_areas: List[str] = Field(default_factory=list)
-    homework: str = ""
-    summary_note: str = ""
-    transcript_summary: str = ""
-    duration_seconds: int = 0
 
-
-class LevelUpdatePayload(BaseModel):
-    level: str
-
-
-class FlashcardReviewPayload(BaseModel):
-    rating: str = Field(pattern="^(again|hard|good|easy)$")
-
-
-class EvaluateTranscriptPayload(BaseModel):
-    lesson_id: str
-    level: str
-    title: str
+class LessonPayload(BaseModel):
+    lesson_id: str = Field(min_length=1, max_length=128)
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    level: CefrLevel | Literal["Free"]
+    title: str = Field(min_length=1, max_length=500)
     topic: str = ""
     grammar_focus: str = ""
     mode: str = "preply_tutor"
     native_language: str = "Portuguese"
-    transcript: List[Dict[str, str]] = Field(default_factory=list)
-    duration_seconds: int = 0
+    duration_seconds: int = Field(default=0, ge=0)
+
+
+class LessonLogPayload(LessonPayload):
+    score: int = Field(ge=1, le=5)
+    estimated_cefr: CefrLevel | Literal[""] = ""
+    cefr_score_0_100: int = Field(default=0, ge=0, le=100)
+    level_reasoning: str = ""
+    went_well: list[str] = Field(default_factory=list)
+    needs_work: list[Correction | str] = Field(default_factory=list)
+    weak_areas: list[str] = Field(default_factory=list)
+    homework: str = ""
+    summary_note: str = ""
+    transcript_summary: str = ""
+
+
+class LevelUpdatePayload(BaseModel):
+    level: CefrLevel
+
+
+class FlashcardReviewPayload(BaseModel):
+    rating: Literal["again", "hard", "good", "easy"]
+
+
+class TranscriptLine(BaseModel):
+    speaker: Literal["Student", "User", "Tutor"] = "Student"
+    text: str = Field(max_length=20000)
+
+
+class EvaluateTranscriptPayload(LessonPayload):
+    transcript: list[TranscriptLine] = Field(default_factory=list, max_length=2000)
 
 
 @app.get("/api/lessons/history")
-async def api_lesson_history(limit: int = 50):
+def api_lesson_history(limit: int = Query(50, ge=1, le=200)):
     """Return past lesson feedback logs and aggregated learning profile."""
     return {
         "history": get_lesson_history(limit=limit),
@@ -214,13 +220,13 @@ async def api_lesson_history(limit: int = 50):
 
 
 @app.get("/api/lessons/profile")
-async def api_lesson_profile():
+def api_lesson_profile():
     """Return aggregated weakness profile for adaptive prompt injection."""
     return get_learning_profile()
 
 
 @app.post("/api/lessons/profile/level")
-async def api_set_level(payload: LevelUpdatePayload):
+def api_set_level(payload: LevelUpdatePayload):
     """Update the student's current CEFR level."""
     set_current_level(payload.level)
     return {"status": "ok", "current_level": payload.level}
@@ -238,11 +244,7 @@ async def _generate_flashcards_from_mistakes(
     if not mistakes and not weak_areas:
         return []
 
-    import google.genai as genai
-    from google.genai import types
-
-    with_existing = get_due_flashcards(limit=100)
-    # Also fetch all cards (including non-due) via db if needed, or due_cards
+    with_existing = await asyncio.to_thread(get_due_flashcards, limit=30)
     existing_summary = [
         f"- {c['front']} => {c['back_answer']}"
         for c in with_existing.get("due_cards", [])[:30]
@@ -275,295 +277,126 @@ Rules:
 
 Return a JSON array of objects with keys: "front", "back_answer", "back_explanation", "category", "weak_area"."""
 
-    api_key = os.getenv("GEMINI_API_KEY")
-    http_opts = types.HttpOptions(timeout=10000)
-    client = (
-        genai.Client(api_key=api_key, http_options=http_opts)
-        if api_key and api_key != "your-api-key"
-        else genai.Client(vertexai=True, project=PROJECT_ID, location=LOCATION, http_options=http_opts)
-    )
-
-    cards_data = None
-    for model_name in ["gemini-flash-lite-latest", os.getenv("EVAL_MODEL", "gemini-3.5-flash")]:
-        try:
-            resp = await asyncio.wait_for(
-                client.aio.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.3,
-                    ),
-                ),
-                timeout=10.0,
-            )
-            parsed = json.loads(resp.text)
-            if isinstance(parsed, list) and parsed:
-                cards_data = parsed
-                break
-        except Exception as e:
-            logger.warning(f"Flashcard generation with {model_name} failed: {e}")
-
+    cards = await generate_json(prompt, CARD_LIST, PROJECT_ID, LOCATION, cards=True)
+    cards_data = [card.model_dump() for card in cards[:5]] if cards else []
     if not cards_data:
-        cards_data = []
+        instruction = ("Corrija para o inglês natural" if "Portuguese" in native_language
+                       else "Say this in natural English")
         for idx, m in enumerate(mistakes):
             if isinstance(m, dict) and m.get("quote") and m.get("correction"):
                 cards_data.append({
-                    "front": f"Corrija para o inglês natural: \"{m['quote']}\"",
+                    "front": f"{instruction}: \"{m['quote']}\"",
                     "back_answer": m["correction"],
                     "back_explanation": m.get("explanation", ""),
                     "category": m.get("category", "Grammar"),
                     "weak_area": weak_areas[idx % len(weak_areas)] if weak_areas else "general",
                 })
 
-    return add_flashcards(cards_data, source_lesson_id=source_lesson_id)
+    return await asyncio.to_thread(add_flashcards, cards_data, source_lesson_id=source_lesson_id)
 
 
 @app.get("/api/flashcards/due")
-async def api_get_due_flashcards(limit: int = 30):
+def api_get_due_flashcards(limit: int = Query(30, ge=1, le=200)):
     """Return due flashcards and spaced-repetition stats."""
     return get_due_flashcards(limit=limit)
 
 
 @app.post("/api/flashcards/generate")
-async def api_generate_flashcards():
+async def api_generate_flashcards(native_language: str = Query("Portuguese", max_length=48)):
     """Generate NEW non-duplicate flashcards from all lesson mistakes and transcripts in SQLite."""
-    profile = get_learning_profile()
-    all_data = get_all_mistakes_and_weak_areas(limit_lessons=50)
+    profile = await asyncio.to_thread(get_learning_profile)
+    all_data = await asyncio.to_thread(get_all_mistakes_and_weak_areas, limit_lessons=50)
     created = await _generate_flashcards_from_mistakes(
         mistakes=all_data.get("mistakes", []),
         weak_areas=all_data.get("weak_areas", []),
         level=profile.get("estimated_level", "A2"),
-        native_language="Portuguese",
+        native_language=native_language,
         source_lesson_id="history-sync",
         transcript_excerpts=all_data.get("transcript_excerpts", []),
     )
-    due_info = get_due_flashcards()
+    due_info = await asyncio.to_thread(get_due_flashcards)
     return {"status": "ok", "created_count": len(created), **due_info}
 
 
 @app.post("/api/flashcards/{card_id}/review")
-async def api_review_flashcard(card_id: int, payload: FlashcardReviewPayload):
+def api_review_flashcard(card_id: int, payload: FlashcardReviewPayload):
     """Record an Anki-style SM-2 review rating for a flashcard."""
     updated = review_flashcard(card_id, payload.rating)
     if "error" in updated:
-        raise HTTPException(status_code=404, detail=updated["error"])
+        code = 404 if updated["error"] == "Flashcard not found" else 409
+        raise HTTPException(status_code=code, detail=updated["error"])
     return {"status": "ok", "card": updated, **get_due_flashcards()}
+
+
+async def _save_report(payload: LessonLogPayload):
+    record = await asyncio.to_thread(
+        log_lesson, **payload.model_dump(exclude={"native_language"})
+    )
+    # The lesson is committed. An optional card failure must not trigger a second log.
+    if not record.get("replayed") and (record["needs_work"] or record["weak_areas"]):
+        try:
+            await _generate_flashcards_from_mistakes(
+                mistakes=record["needs_work"],
+                weak_areas=record["weak_areas"],
+                level=record["estimated_cefr"] or record["level"],
+                native_language=payload.native_language,
+                source_lesson_id=record["lesson_id"],
+            )
+        except Exception as exc:
+            logger.warning("Saved lesson without new cards (%s)", type(exc).__name__)
+    return {"status": "ok", "record": record, "profile": await asyncio.to_thread(get_learning_profile)}
 
 
 @app.post("/api/lessons/log")
 async def api_log_lesson(payload: LessonLogPayload):
-    """Save a structured post-lesson feedback log to SQLite."""
-    record = log_lesson(
-        lesson_id=payload.lesson_id,
-        level=payload.level,
-        title=payload.title,
-        topic=payload.topic,
-        grammar_focus=payload.grammar_focus,
-        mode=payload.mode,
-        score=payload.score,
-        estimated_cefr=payload.estimated_cefr,
-        cefr_score_0_100=payload.cefr_score_0_100,
-        level_reasoning=payload.level_reasoning,
-        went_well=payload.went_well,
-        needs_work=payload.needs_work,
-        weak_areas=payload.weak_areas,
-        homework=payload.homework,
-        summary_note=payload.summary_note,
-        transcript_summary=payload.transcript_summary,
-        duration_seconds=payload.duration_seconds,
-    )
-    await _generate_flashcards_from_mistakes(
-        mistakes=payload.needs_work,
-        weak_areas=payload.weak_areas,
-        level=payload.level,
-        native_language="Portuguese",
-        source_lesson_id=payload.lesson_id,
-    )
-    await _generate_flashcards_from_mistakes(
-        mistakes=data.get("needs_work", []),
-        weak_areas=data.get("weak_areas", []),
-        level=data.get("estimated_cefr", prev_profile.get("estimated_level", "A2")),
-        native_language=payload.native_language,
-        source_lesson_id=payload.lesson_id,
-    )
-    return {"status": "ok", "record": record, "profile": get_learning_profile()}
+    """Save structured feedback supplied directly by the live tutor."""
+    return await _save_report(payload)
 
 
 @app.post("/api/lessons/evaluate")
 async def api_evaluate_lesson(payload: EvaluateTranscriptPayload):
-    """Generate a structured post-lesson evaluation from transcript and save it."""
-    import google.genai as genai
-    from google.genai import types
+    """Evaluate student speech. Empty sessions and unavailable models never change progress."""
+    if payload.session_id:
+        saved = await asyncio.to_thread(get_session_report, payload.session_id)
+        if saved:
+            return {"status": "ok", "record": {**saved, "replayed": True},
+                    "profile": await asyncio.to_thread(get_learning_profile)}
 
-    transcript_text = "\n".join(
-        f"{item.get('speaker', 'User')}: {item.get('text', '')}"
-        for item in payload.transcript
-        if item.get("text", "").strip()
+    lines = [line for line in payload.transcript if line.text.strip()]
+    if not any(line.speaker in {"Student", "User"} for line in lines):
+        return {"status": "incomplete"}
+
+    transcript = "\n".join(f"{line.speaker}: {line.text.strip()}" for line in lines)
+    if len(transcript) > 120_000:
+        raise HTTPException(status_code=413, detail="Transcript too long")
+    profile = await asyncio.to_thread(get_learning_profile)
+    pcm = bytes(session_audio_buffers.get(payload.session_id) or b"") if payload.session_id else b""
+    wav_bytes = await asyncio.to_thread(_pcm16_to_wav, pcm) if len(pcm) > 3200 else None
+    report = await generate_json(
+        evaluation_prompt(payload, profile, transcript, has_audio=bool(wav_bytes)),
+        REPORT,
+        PROJECT_ID,
+        LOCATION,
+        audio_wav=wav_bytes,
     )
-
-    if not transcript_text.strip():
-        record = log_lesson(
-            lesson_id=payload.lesson_id,
-            level=payload.level,
-            title=payload.title,
-            topic=payload.topic,
-            grammar_focus=payload.grammar_focus,
-            mode=payload.mode,
-            score=3,
-            went_well=["Started the speaking session and practiced live interaction."],
-            needs_work=[
-                {
-                    "category": "Fluency",
-                    "quote": "(Short session)",
-                    "correction": "Try speaking at least 4-5 full sentences in your next session.",
-                    "explanation": "Longer turns help your tutor evaluate grammar and pronunciation.",
-                }
-            ],
-            weak_areas=["fluency-hesitation"],
-            homework="Practice 5 sentences aloud using today's target structure.",
-            summary_note="Session ended early before full evaluation.",
-            transcript_summary="",
-            duration_seconds=payload.duration_seconds,
+    if report is None and wav_bytes is not None:
+        # Fallback to text-only evaluation if audio payload fails
+        report = await generate_json(
+            evaluation_prompt(payload, profile, transcript, has_audio=False),
+            REPORT,
+            PROJECT_ID,
+            LOCATION,
         )
-        await _generate_flashcards_from_mistakes(
-        mistakes=payload.needs_work,
-        weak_areas=payload.weak_areas,
-        level=payload.level,
-        native_language="Portuguese",
-        source_lesson_id=payload.lesson_id,
-    )
-    await _generate_flashcards_from_mistakes(
-        mistakes=data.get("needs_work", []),
-        weak_areas=data.get("weak_areas", []),
-        level=data.get("estimated_cefr", prev_profile.get("estimated_level", "A2")),
-        native_language=payload.native_language,
-        source_lesson_id=payload.lesson_id,
-    )
-    return {"status": "ok", "record": record, "profile": get_learning_profile()}
+    if report is None:
+        raise HTTPException(status_code=503, detail="Evaluation temporarily unavailable")
+    if payload.session_id:
+        session_audio_buffers.pop(payload.session_id, None)
 
-    prev_profile = get_learning_profile()
-    prompt = f"""You are an expert Preply English tutor evaluating a 1-on-1 speaking lesson.
-Lesson: {payload.title} (Target CEFR Level: {payload.level})
-Grammar Focus: {payload.grammar_focus}
-Topic: {payload.topic}
-Student Native Language: {payload.native_language}
-Previous AI-Estimated CEFR Level: {prev_profile.get('estimated_level', 'A2')} ({prev_profile.get('estimated_subscore', 25)}/100)
-Previous Top Weak Areas: {', '.join(w['area'] for w in prev_profile.get('top_weak_areas', []))}
-
-Transcript:
-{transcript_text}
-
-IMPORTANT STT / ASR EVALUATION RULE (PAST SIMPLE -ed & PHONETIC NEAR-HOMOPHONES):
-- Live speech-to-text (STT) frequently drops unstressed word-final '-ed' sounds (/t/, /d/, /ɪd/), transcribing e.g. "cooked" as "cook" or "worked" as "work", and occasionally mishears acoustically similar words (e.g. "cook" -> "took", "cold" -> "code", "farofa" -> "favorable").
-- If the surrounding temporal context is clearly in the past (e.g., "yesterday", "last weekend", "on Sunday", or other past verbs like "went", "was", "did" in the same story), DO NOT penalize a missing '-ed' in the transcript as a definite grammar mistake!
-- Similarly, if a single word looks like a bizarre/illogical verb choice that is acoustically 1 consonant away from a logical word in context (e.g. "didn't took" when talking about cooking -> likely "didn't cook"), do NOT flag it as a grammar error.
-- Focus grammar corrections on unambiguous errors (e.g., wrong verb choice "make questions", missing subject "is a holiday", wrong word order). You may mention '-ed' pronunciation only as a gentle reminder if helpful.
-
-Return a JSON object with:
-- "score": integer 1 to 5 (1=needs heavy support, 3=solid for level, 5=mastered)
-- "estimated_cefr": string, your updated estimate of the student's true spoken English level ("A1", "A2", "B1", "B2", "C1", or "C2") based on grammar accuracy, vocabulary range, and fluency in this transcript + previous profile
-- "cefr_score_0_100": integer 0 to 100 on the CEFR proficiency scale (A1: 1-16, A2: 17-33, B1: 34-50, B2: 51-67, C1: 68-84, C2: 85-100)
-- "level_reasoning": 1-2 sentences in {payload.native_language} explaining why you estimate this CEFR level right now
-- "went_well": array of 2-3 specific compliments quoting good phrases/grammar the student used (in {payload.native_language}, quoting English phrases)
-- "needs_work": array of 2-4 objects, each with:
-  - "category": one of "Grammar", "Vocabulary/Phrasing", "Pronunciation/Fluency"
-  - "quote": exact quote of what the student said
-  - "correction": natural corrected English version
-  - "explanation": short friendly explanation in {payload.native_language}
-- "weak_areas": array of 2-4 short lowercase kebab-case tags (e.g. "subject-verb-agreement", "past-simple-did", "prepositions-in-on-at", "article-usage", "question-formation")
-- "homework": 1 actionable 5-minute practice task for before the next lesson (in {payload.native_language})
-- "summary_note": 1-2 sentence encouraging wrap-up and focus for next class (in {payload.native_language})
-"""
-
-    api_key = os.getenv("GEMINI_API_KEY")
-    http_opts = types.HttpOptions(timeout=12000)
-    if api_key and api_key != "your-api-key":
-        client = genai.Client(api_key=api_key, http_options=http_opts)
-    else:
-        client = genai.Client(vertexai=True, project=PROJECT_ID, location=LOCATION, http_options=http_opts)
-
-    eval_models = [
-        os.getenv("EVAL_MODEL", "gemini-3.5-flash"),
-        "gemini-flash-lite-latest",
-        "gemini-3.8-flash",
-    ]
-    data = None
-    last_err = None
-    for eval_model in eval_models:
-        try:
-            resp = await asyncio.wait_for(
-                client.aio.models.generate_content(
-                    model=eval_model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.3,
-                    ),
-                ),
-                timeout=12.0,
-            )
-            data = json.loads(resp.text)
-            break
-        except Exception as e:
-            last_err = e
-            logger.warning(f"Evaluation with {eval_model} failed/timed out: {e}")
-
-    if data is None:
-        logger.error(f"All evaluation models failed: {last_err}")
-        data = {
-            "score": 3,
-            "estimated_cefr": prev_profile.get("estimated_level", "A2"),
-            "cefr_score_0_100": prev_profile.get("estimated_subscore", 25),
-            "level_reasoning": "Avaliação automática temporariamente indisponível; nível mantido com base no histórico.",
-            "went_well": ["Participou ativamente da aula de conversação em inglês."],
-            "needs_work": [
-                {
-                    "category": "Grammar",
-                    "quote": "Transcrição salva para revisão",
-                    "correction": "Continue praticando frases completas com o foco da aula.",
-                    "explanation": f"Foco recomendado: {payload.grammar_focus or payload.title}.",
-                }
-            ],
-            "weak_areas": ["fluency-practice"],
-            "homework": f"Revisar as expressões-chave de: {payload.title}.",
-            "summary_note": "Boa prática! A transcrição foi salva no seu histórico.",
-        }
-
-    record = log_lesson(
-        lesson_id=payload.lesson_id,
-        level=payload.level,
-        title=payload.title,
-        topic=payload.topic,
-        grammar_focus=payload.grammar_focus,
-        mode=payload.mode,
-        score=max(1, min(5, int(data.get("score", 3)))),
-        estimated_cefr=data.get("estimated_cefr", prev_profile.get("estimated_level", "A2")),
-        cefr_score_0_100=int(data.get("cefr_score_0_100", prev_profile.get("estimated_subscore", 25)) or 25),
-        level_reasoning=data.get("level_reasoning", ""),
-        went_well=data.get("went_well", []),
-        needs_work=data.get("needs_work", []),
-        weak_areas=data.get("weak_areas", []),
-        homework=data.get("homework", ""),
-        summary_note=data.get("summary_note", ""),
-        transcript_summary=transcript_text[:2000],
-        duration_seconds=payload.duration_seconds,
-    )
-    await _generate_flashcards_from_mistakes(
-        mistakes=payload.needs_work,
-        weak_areas=payload.weak_areas,
-        level=payload.level,
-        native_language="Portuguese",
-        source_lesson_id=payload.lesson_id,
-    )
-    await _generate_flashcards_from_mistakes(
-        mistakes=data.get("needs_work", []),
-        weak_areas=data.get("weak_areas", []),
-        level=data.get("estimated_cefr", prev_profile.get("estimated_level", "A2")),
-        native_language=payload.native_language,
-        source_lesson_id=payload.lesson_id,
-    )
-    return {"status": "ok", "record": record, "profile": get_learning_profile()}
+    return await _save_report(LessonLogPayload(
+        **payload.model_dump(exclude={"transcript"}),
+        **report.model_dump(),
+        transcript_summary=transcript[:2000],
+    ))
 
 
 @app.get("/{full_path:path}")
@@ -587,28 +420,20 @@ async def authenticate(request: Request):
     try:
         data = await request.json()
         recaptcha_token = data.get("recaptcha_token")
-        
+
         # Check if ReCAPTCHA is configured
-        if not RECAPTCHA_SITE_KEY:
-             logger.warning("⚠️ RECAPTCHA_SITE_KEY not set: Skipping validation (Simple Mode)")
-             # Proceed without validation
-        else:
+        if RECAPTCHA_SITE_KEY and not DEV_MODE:
             if not recaptcha_token:
                 raise HTTPException(status_code=400, detail="Missing ReCAPTCHA token")
 
-            if DEV_MODE:
-                logger.info("🔧 DEV_MODE enabled: Skipping ReCAPTCHA validation")
-                validation_result = {'valid': True, 'passes_threshold': True}
-            else:
-                validation_result = recaptcha_validator.validate_token(
-                    token=recaptcha_token,
-                    recaptcha_action="LOGIN"
-                )
-            
+            validation_result = await asyncio.to_thread(
+                recaptcha_validator.validate_token, token=recaptcha_token, recaptcha_action="LOGIN"
+            )
+
             if not validation_result['valid']:
                 logger.warning(f"ReCAPTCHA failed: {validation_result.get('error')}")
                 raise HTTPException(status_code=403, detail="ReCAPTCHA validation failed")
-                
+
             if not validation_result['passes_threshold']:
                 logger.warning(f"ReCAPTCHA score too low: {validation_result.get('score')}")
                 raise HTTPException(status_code=403, detail="ReCAPTCHA score too low")
@@ -616,9 +441,9 @@ async def authenticate(request: Request):
         session_token = str(uuid.uuid4())
         cleanup_tokens()
         valid_tokens[session_token] = time.time()
-        
+
         return {"session_token": session_token, "session_time_limit": SESSION_TIME_LIMIT}
-        
+
     except Exception as e:
         logger.error(f"Auth error: {e}")
         if isinstance(e, HTTPException):
@@ -626,113 +451,116 @@ async def authenticate(request: Request):
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket, token: Optional[str] = None):
+async def websocket_endpoint(
+    websocket: WebSocket,
+    token: Optional[str] = None,
+    session_id: Optional[str] = None,
+):
     """
     WebSocket endpoint for Gemini Live.
     Requires a valid session token generated via /api/auth.
     """
     await websocket.accept()
-    
-    # Validate Token
-    if not token or token not in valid_tokens:
-        logger.warning("Invalid or missing session token")
+
+    cleanup_tokens()
+    if not token or valid_tokens.pop(token, None) is None:
         await websocket.close(code=4003, reason="Unauthorized")
         return
-        
-    # Remove token (one-time use)
-    del valid_tokens[token]
-    
-    logger.info("WebSocket connection accepted and authenticated")
 
-    # Wait for initial setup message
-    setup_config = None
     try:
-        # We expect the first message to be the setup JSON
-        message = await websocket.receive_text()
-        initial_data = json.loads(message)
-        if "setup" in initial_data:
-            setup_config = initial_data["setup"]
-            logger.info("Received setup configuration from client")
-    except Exception as e:
-        logger.warning(f"Error receiving setup config: {e}")
+        message = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+        setup_config = json.loads(message)["setup"]
+        if not isinstance(setup_config, dict):
+            raise ValueError("Missing session configuration")
+    except WebSocketDisconnect:
+        return
+    except (ValueError, TypeError, KeyError, asyncio.TimeoutError):
+        await websocket.close(code=1008, reason="Invalid setup")
+        return
 
-    audio_input_queue = asyncio.Queue()
-    video_input_queue = asyncio.Queue()
-    text_input_queue = asyncio.Queue()
+    audio_input_queue = asyncio.Queue(maxsize=64)
+    video_input_queue = asyncio.Queue(maxsize=3)
+    text_input_queue = asyncio.Queue(maxsize=16)
 
-    async def audio_output_callback(data):
-        await websocket.send_bytes(data)
-
-    async def audio_interrupt_callback():
-        # The event queue handles the JSON message, but we might want to do something else here
-        pass
-
-    gemini_client = GeminiLive(
-        project_id=PROJECT_ID,
-        location=LOCATION,
-        model=MODEL,
-        input_sample_rate=16000
-    )
+    if session_id:
+        while len(session_audio_buffers) >= MAX_AUDIO_SESSIONS and session_id not in session_audio_buffers:
+            oldest_key = next(iter(session_audio_buffers))
+            session_audio_buffers.pop(oldest_key, None)
+        session_audio_buffers.setdefault(session_id, bytearray())
 
     async def receive_from_client():
-        try:
-            while True:
-                message = await websocket.receive()
-                
-                if "bytes" in message and message["bytes"]:
-                    await audio_input_queue.put(message["bytes"])
-                elif "text" in message and message["text"]:
-                    text = message["text"]
-                    try:
-                        payload = json.loads(text)
-                        if isinstance(payload, dict) and payload.get("type") == "image":
-                            # Handle base64 image
-                            image_data = base64.b64decode(payload["data"])
-                            await video_input_queue.put(image_data)
-                            continue
-                        elif isinstance(payload, dict) and "realtime_input" in payload:
-                             # Forward realtime input (audio/video chunks)
-                             # The SDK JS sends 'realtime_input' for generic media chunks
-                             # For now we handle simpler case or adapt GeminiLive class
-                             pass
-                    except json.JSONDecodeError:
-                        pass
-                    
-                    await text_input_queue.put(text)
-        except WebSocketDisconnect:
-            logger.info("WebSocket disconnected")
-        except Exception as e:
-            logger.error(f"Error receiving from client: {e}")
-
-    receive_task = asyncio.create_task(receive_from_client())
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                return
+            if message.get("bytes"):
+                chunk = message["bytes"]
+                if session_id and session_id in session_audio_buffers:
+                    buf = session_audio_buffers[session_id]
+                    if len(buf) + len(chunk) <= MAX_AUDIO_BYTES_PER_SESSION:
+                        buf.extend(chunk)
+                await audio_input_queue.put(chunk)
+            elif message.get("text"):
+                try:
+                    payload = json.loads(message["text"])
+                except json.JSONDecodeError:
+                    await text_input_queue.put(message["text"])
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("type") == "audio_stream_end":
+                    # Queue the marker after all earlier PCM chunks.
+                    await audio_input_queue.put(None)
+                    continue
+                if payload.get("type") == "image":
+                    await video_input_queue.put(base64.b64decode(payload["data"], validate=True))
+                # The SDK accepts plain text, not the browser's serialized envelope.
+                for turn in payload.get("client_content", {}).get("turns", []):
+                    for part in turn.get("parts", []):
+                        text = part.get("text")
+                        if isinstance(text, str) and text.strip():
+                            await text_input_queue.put(text)
 
     async def run_session():
-        async for event in gemini_client.start_session(
+        gemini_client = GeminiLive(
+            project_id=PROJECT_ID, location=LOCATION, model=MODEL, input_sample_rate=16000
+        )
+        events = gemini_client.start_session(
             audio_input_queue=audio_input_queue,
             video_input_queue=video_input_queue,
             text_input_queue=text_input_queue,
-            audio_output_callback=audio_output_callback,
-            audio_interrupt_callback=audio_interrupt_callback,
-            setup_config=setup_config
-        ):
-            if event:
-                # Forward events (transcriptions, etc) to client
-                await websocket.send_json(event)
+            audio_output_callback=websocket.send_bytes,
+            setup_config=setup_config,
+        )
+        async with aclosing(events):
+            async for event in events:
+                if event:
+                    await websocket.send_json(event)
 
+    tasks = [asyncio.create_task(receive_from_client()), asyncio.create_task(run_session())]
+    code, reason = 1000, ""
     try:
-        await asyncio.wait_for(run_session(), timeout=SESSION_TIME_LIMIT)
-    except asyncio.TimeoutError:
-        logger.info("Session time limit reached")
-        await websocket.close(code=1000, reason="Session time limit reached")
-    except Exception as e:
-        logger.error(f"Error in Gemini session: {e}")
+        done, _ = await asyncio.wait(
+            tasks, timeout=SESSION_TIME_LIMIT, return_when=asyncio.FIRST_COMPLETED
+        )
+        if not done:
+            reason = "Session time limit reached"
+        for task in done:
+            task.result()
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        logger.warning("Live session failed (%s)", type(exc).__name__)
+        code, reason = 1011, "Live session unavailable"
     finally:
-        receive_task.cancel()
-        # Ensure websocket is closed if not already
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         try:
-            await websocket.close()
-        except:
+            await websocket.close(code=code, reason=reason)
+        except (RuntimeError, WebSocketDisconnect):
             pass
+
 
 if __name__ == "__main__":
     import uvicorn

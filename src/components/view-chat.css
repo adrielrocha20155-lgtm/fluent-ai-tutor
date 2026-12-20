@@ -1,0 +1,252 @@
+view-chat {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+view-chat [hidden] { display: none !important; }
+
+.classroom-shell {
+  max-width: 1120px;
+  min-height: calc(100dvh - var(--header-height, 72px));
+  margin: 0 auto;
+  padding: 18px 24px calc(20px + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.classroom-shell button {
+  min-height: 44px;
+  font-size: 0.92rem;
+}
+
+.classroom-nav,
+view-chat .lesson-heading,
+view-chat .lesson-meta,
+view-chat .call-bar,
+view-chat #active-controls {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+view-chat .lesson-heading h1 {
+  font-size: clamp(1.35rem, 3vw, 1.8rem);
+  line-height: 1.25;
+  margin: 6px 0 0;
+}
+
+view-chat .lesson-meta {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  font-weight: 700;
+  font-size: 0.8rem;
+  color: var(--color-text-muted);
+}
+
+view-chat .lesson-meta span:first-child {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--color-success-bg);
+  color: var(--color-accent-secondary);
+}
+
+view-chat #call-time {
+  font-size: 1.25rem;
+  color: var(--color-text-sub);
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+view-chat .lesson-goals {
+  font-size: 0.9rem;
+  color: var(--color-text-sub);
+}
+
+view-chat .lesson-goals summary {
+  width: fit-content;
+  padding: 6px 0;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+view-chat .lesson-goals ul { margin: 4px 0 6px; padding-left: 24px; }
+
+.classroom-main {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.classroom-main.no-transcript { grid-template-columns: minmax(0, 1fr); }
+
+view-chat .orb-stage {
+  --voice-color: var(--color-accent-secondary);
+  background: radial-gradient(ellipse at center, rgba(var(--color-accent-primary-rgb), 0.09), transparent 75%),
+    var(--color-surface);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 16px;
+  padding: 24px;
+}
+
+view-chat .voice-meter {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: min(100%, 340px);
+  height: 36px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--color-text-muted);
+}
+
+view-chat .voice-meter span { flex: none; }
+view-chat audio-visualizer { min-width: 0; flex: 1; }
+
+view-chat:not([data-phase=live]) .voice-meter {
+  display: none;
+}
+
+view-chat .voice-orb {
+  display: grid;
+  place-items: center;
+  width: 100px;
+  height: 100px;
+  margin: 22px;
+  color: var(--voice-color);
+  border-radius: 50%;
+  border: 1px solid var(--voice-color);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 12px color-mix(in srgb, var(--voice-color) 10%, transparent),
+    0 0 0 24px color-mix(in srgb, var(--voice-color) 5%, transparent);
+}
+
+view-chat .orb-stage[data-state=muted] { --voice-color: var(--color-text-muted); }
+view-chat .orb-stage[data-state=error] { --voice-color: var(--color-danger); }
+view-chat .orb-stage:not(.is-muted) .mic-off { display: none; }
+
+@media (prefers-reduced-motion: no-preference) {
+  view-chat .orb-stage:is([data-state=connecting], [data-state=speaking], [data-state=saving], [data-state=thinking]) .voice-orb {
+    animation: classroom-pulse 1.4s ease-in-out infinite;
+  }
+}
+
+@keyframes classroom-pulse {
+  50% { transform: scale(1.07); }
+}
+
+view-chat #orb-state-label {
+  max-width: 36ch;
+  font-weight: 700;
+  font-size: 1.1rem;
+  line-height: 1.4;
+}
+
+view-chat #call-help { margin: 0; max-width: 38ch; font-size: 0.95rem; }
+
+view-chat #transcript-pane {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 300px;
+}
+
+view-chat #transcript-pane h2 {
+  margin: 0;
+  padding: 16px 20px;
+  border-bottom: var(--glass-border);
+  font: 700 0.93rem var(--font-body);
+}
+
+view-chat live-transcript { flex: 1 1 0; min-height: 0; }
+
+view-chat .call-bar {
+  position: sticky;
+  bottom: calc(8px + env(safe-area-inset-bottom));
+  padding: 12px;
+  flex-wrap: wrap;
+  justify-content: center;
+  background-color: var(--color-surface-solid);
+  z-index: 1;
+}
+
+view-chat #active-controls { flex-wrap: wrap; justify-content: center; }
+
+view-chat #speed-btn[aria-pressed=true] {
+  background: var(--color-success-bg);
+  color: var(--color-accent-secondary);
+  border-color: currentColor;
+}
+
+view-chat #mute-btn[aria-pressed=true] {
+  background: var(--color-danger-bg);
+  border-color: var(--color-danger);
+}
+
+view-chat #end-call-btn { border: 0; background: #bc3247; color: white; }
+view-chat #end-call-btn:hover { background: #a32539; }
+
+@media (max-width: 800px) {
+  .classroom-shell { padding: 12px 16px calc(16px + env(safe-area-inset-bottom)); gap: 10px; }
+  .classroom-main { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .classroom-shell button { font-size: 0.84rem; padding: 10px 12px; }
+  view-chat .lesson-heading { align-items: flex-start; }
+  view-chat #call-time { font-size: 1rem; }
+  view-chat .lesson-meta { gap: 6px; font-size: 0.75rem; }
+  view-chat .orb-stage { padding: 16px; gap: 10px; }
+  view-chat .voice-orb { width: 72px; height: 72px; }
+  view-chat .voice-orb svg { width: 36px; }
+  view-chat .voice-meter { height: 20px; }
+  view-chat #transcript-pane { height: 36dvh; min-height: 220px; }
+  view-chat .call-bar { gap: 6px; padding: 8px; }
+  view-chat #active-controls { gap: 6px; }
+}
+
+@media (max-width: 580px) {
+  view-chat #active-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  view-chat #active-controls button { padding: 6px; height: 100%; }
+  view-chat .call-bar > * { width: 100%; }
+}
+
+@media (max-width: 800px) {
+  /* Keep the call controls below the transcript, even when the title wraps. */
+  view-chat[data-phase=live] .classroom-main:not(.no-transcript) {
+    grid-template-rows: auto minmax(185px, 1fr);
+  }
+  view-chat[data-phase=live] #transcript-pane {
+    height: auto;
+    min-height: 185px;
+  }
+  view-chat[data-phase=live] .orb-stage {
+    display: grid;
+    grid-template-columns: 58px minmax(0, 1fr);
+    align-content: center;
+    text-align: left;
+    column-gap: 16px;
+    padding-inline: 24px;
+  }
+  view-chat .voice-meter { grid-column: 2; font-size: .75rem; }
+  view-chat .voice-meter span { min-width: 34px; }
+  view-chat .voice-meter ~ .voice-orb { margin: 16px; }
+  view-chat[data-phase=live] .orb-stage .voice-orb {
+    grid-column: 1;
+    grid-row: 1 / 4;
+    width: 46px;
+    height: 46px;
+    margin: 0;
+    box-shadow: 0 0 0 8px color-mix(in srgb, var(--voice-color) 10%, transparent);
+  }
+  view-chat .orb-stage .voice-orb svg { width: 28px; }
+  view-chat #orb-state-label { font-size: 1rem; }
+}
+
+@media (max-height: 500px) {
+  view-chat .call-bar { position: static; }
+}

@@ -1,627 +1,329 @@
-import lessonsData from '../data/lessons.json';
+import lessons from '../data/lessons.json';
+import { escapeHtml as esc } from '../lib/html.js';
+import { icon } from '../lib/icons.js';
+import { readSetting, saveSetting } from '../lib/preferences.js';
+import { levels, learningPath, matchesLesson, conversationLesson, reviewLesson } from '../lib/practice.js';
+import './view-missions.css';
+
+const topics = [
+  ['Entrevista de TI', 'IT Job Interview (Behavioral & Tech)'],
+  ['Viagem', 'Airport, Hotel & Travel Situations'],
+  ['Reunião', 'Daily Standup & Technical Meeting'],
+  ['Dia a dia', 'Casual Everyday Conversation'],
+];
+
+const number = value => String(value).padStart(2, '0');
+const score = value => value ? Number(value).toLocaleString('pt-BR', { maximumFractionDigits: 1 }) : '—';
+
+async function load(url) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
+  if (!response.ok) throw new Error('Failed to load study data');
+  return response.json();
+}
 
 class ViewMissions extends HTMLElement {
-  constructor() {
-    super();
-    this.profile = null;
-    this.history = [];
-    this.flashcardsDueCount = 0;
-    this.isLoading = true;
-    this.selectedLevel = localStorage.getItem('preply_level') || 'A2';
-    this.showHistory = false;
-  }
+  level = readSetting('preply_level');
+  profile = null;
+  history = [];
+  deck = null;
+  pendingSave = Promise.resolve();
 
-  async connectedCallback() {
-    this.renderShell();
-    this.renderInsightsSkeleton();
-    await this.loadLearningData();
-  }
-
-  async loadLearningData() {
-    this.isLoading = true;
-    try {
-      const [histRes, fcRes] = await Promise.all([
-        fetch('/api/lessons/history?limit=30'),
-        fetch('/api/flashcards/due?limit=1'),
-      ]);
-      if (histRes.ok) {
-        const data = await histRes.json();
-        this.profile = data.profile || null;
-        this.history = data.history || [];
-        if (this.profile?.current_level && !localStorage.getItem('preply_level')) {
-          this.selectedLevel = this.profile.current_level;
-        }
-      }
-      if (fcRes.ok) {
-        const fcData = await fcRes.json();
-        this.flashcardsDueCount = fcData.due_count || 0;
-      }
-    } catch (e) {
-      console.warn('Could not load learning history:', e);
-    } finally {
-      this.isLoading = false;
-    }
-    this.renderAiInsightsPanel();
-    this.renderLevelTabs();
-    this.renderLessons();
-    this.renderHistoryPanel();
-  }
-
-  renderShell() {
-    const options = `
-      <option>🇧🇷 Portuguese</option>
-      <option>🇬🇧 English</option>
-      <option>🇪🇸 Spanish</option>
-      <option>🇫🇷 French</option>
-      <option>🇩🇪 German</option>
-      <option>🇮🇹 Italian</option>
-      <option>🇯🇵 Japanese</option>
-      <option>🇰🇷 Korean</option>
-    `;
-
+  connectedCallback() {
     this.innerHTML = `
-      <div class="container" style="padding-bottom: var(--spacing-xxl);">
-        <!-- Unified CEFR Progress & Weakness Insights -->
-        <div id="ai-insights-panel" style="
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-          gap: var(--spacing-md);
-          margin-bottom: var(--spacing-md);
-        "></div>
-
-        <!-- Collapsible Feedback Logs Drawer -->
-        <div id="history-panel" style="display: none; margin-bottom: var(--spacing-lg);"></div>
-
-        <!-- Quick Actions Row: Focused Error Review + Free-Topic Roleplay -->
-        <div style="
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-          gap: var(--spacing-md);
-          margin-bottom: var(--spacing-lg);
-        ">
-          <!-- Card: Focused Error Review -->
-          <div class="glass-panel" style="
-            padding: var(--spacing-lg);
-            display: flex;
-            flex-direction: column;
-            justify-content: space-between;
-            gap: 12px;
-            border-left: 4px solid var(--color-warning);
-          ">
-            <div>
-              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
-                <span style="font-size: 0.75rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.8px; color: var(--color-warning);">Targeted Practice</span>
-                <span style="font-size: 1.2rem;">🎯</span>
-              </div>
-              <h3 style="margin: 0 0 6px 0; font-size: 1.15rem;">Revisão Focada nos Meus Erros</h3>
-              <p style="margin: 0; font-size: 0.88rem; color: var(--color-text-sub);">
-                Sessão rápida gerada automaticamente a partir das dificuldades registradas no seu histórico SQLite.
-              </p>
-            </div>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-              <button id="open-flashcards-btn" class="btn-primary" style="background: var(--color-warning); color: #111827;">
-                🃏 Revisar seus erros aqui
-              </button>
-              <button id="start-error-review-btn" class="btn-secondary" style="
-                border-color: var(--color-warning);
-                color: var(--color-text-main);
-              ">Praticar em Voz →</button>
-            </div>
-          </div>
-
-          <!-- Card: Free-Topic / Roleplay -->
-          <div class="glass-panel" style="
-            padding: var(--spacing-lg);
-            display: flex;
-            flex-direction: column;
-            justify-content: space-between;
-            gap: 12px;
-            border-left: 4px solid var(--color-accent-secondary);
-          ">
-            <div>
-              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
-                <span style="font-size: 0.75rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.8px; color: var(--color-accent-secondary);">Open Conversation</span>
-                <span style="font-size: 1.2rem;">🎙️</span>
-              </div>
-              <h3 style="margin: 0 0 8px 0; font-size: 1.15rem;">Prática Livre / Roleplay</h3>
-              <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px;">
-                <button class="topic-chip" data-topic="IT Job Interview (Behavioral & Tech)" style="font-size: 0.76rem; padding: 4px 10px; border-radius: 999px; background: var(--color-surface-elevated); color: var(--color-text-sub); border: var(--glass-border);">💼 Entrevista de TI</button>
-                <button class="topic-chip" data-topic="Airport, Hotel & Travel Situations" style="font-size: 0.76rem; padding: 4px 10px; border-radius: 999px; background: var(--color-surface-elevated); color: var(--color-text-sub); border: var(--glass-border);">✈️ Viagens</button>
-                <button class="topic-chip" data-topic="Daily Standup & Technical Meeting" style="font-size: 0.76rem; padding: 4px 10px; border-radius: 999px; background: var(--color-surface-elevated); color: var(--color-text-sub); border: var(--glass-border);">💻 Reunião Técnica</button>
-                <button class="topic-chip" data-topic="Casual Everyday Conversation" style="font-size: 0.76rem; padding: 4px 10px; border-radius: 999px; background: var(--color-surface-elevated); color: var(--color-text-sub); border: var(--glass-border);">☕ Conversa Casual</button>
-              </div>
-            </div>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-              <input id="free-topic-input" type="text" placeholder="Digite qualquer tema ou cenário..." style="
-                flex: 1;
-                min-width: 180px;
-                padding: 10px 14px;
-                border-radius: var(--radius-md);
-                border: var(--glass-border);
-                background: var(--color-surface-elevated);
-                color: var(--color-text-main);
-                font-size: 0.9rem;
-              " />
-              <button id="start-free-lesson-btn" class="btn-primary">Iniciar Aula →</button>
-            </div>
+      <div class="container study">
+        <div class="study-heading section-heading">
+          <h1>${this.section === 'history' ? 'Histórico de aulas' : 'Minhas aulas'}</h1>
+          <div class="segmented mode-switch" role="group" aria-label="Modo da aula">
+            <button id="mode-teacher" data-mode="preply_tutor" title="O tutor pode explicar no seu idioma">${icon('teacher', 18)} Tutor 1 a 1</button>
+            <button id="mode-immersive" data-mode="immergo_immersive" title="Conversa apenas no idioma praticado">${icon('bars', 18)} Imersão</button>
           </div>
         </div>
-
-        <!-- Compact Language & Lesson Style Bar -->
-        <div class="glass-panel" style="
-          padding: var(--spacing-md) var(--spacing-lg);
-          margin-bottom: var(--spacing-xl);
-          display: flex;
-          flex-wrap: wrap;
-          align-items: center;
-          justify-content: space-between;
-          gap: var(--spacing-md);
-        ">
-          <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
-            <div style="display: flex; align-items: center; gap: 6px;">
-              <label for="from-lang" style="font-size: 0.78rem; font-weight: 700; color: var(--color-text-muted); text-transform: uppercase;">Falo:</label>
-              <select id="from-lang" style="padding: 8px 12px; border: var(--glass-border); border-radius: var(--radius-sm); background: var(--color-surface-elevated); color: var(--color-text-main); font-weight: 600; font-size: 0.9rem;">
-                ${options}
-              </select>
-            </div>
-            <span style="color: var(--color-text-muted);">➔</span>
-            <div style="display: flex; align-items: center; gap: 6px;">
-              <label for="to-lang" style="font-size: 0.78rem; font-weight: 700; color: var(--color-accent-secondary); text-transform: uppercase;">Aprendo:</label>
-              <select id="to-lang" style="padding: 8px 12px; border: 1px solid var(--color-accent-primary); border-radius: var(--radius-sm); background: var(--color-surface-elevated); color: var(--color-text-main); font-weight: 700; font-size: 0.9rem;">
-                ${options}
-              </select>
-            </div>
-          </div>
-
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <button id="mode-teacher" class="mode-btn" style="padding: 8px 14px; border-radius: var(--radius-sm); font-weight: 700; font-size: 0.85rem; display: flex; align-items: center; gap: 6px;">
-              <span>🧑‍🏫</span><span>Preply 1-on-1 Tutor</span>
-            </button>
-            <button id="mode-immersive" class="mode-btn" style="padding: 8px 14px; border-radius: var(--radius-sm); font-weight: 700; font-size: 0.85rem; display: flex; align-items: center; gap: 6px;">
-              <span>🎭</span><span>Immersive Only</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- CEFR Curriculum Section -->
-        <div style="display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: var(--spacing-md);">
-          <div>
-            <h2 style="font-size: 1.7rem; margin: 0;">Trilha Estruturada por Nível (CEFR)</h2>
-            <p style="margin: 4px 0 0 0; font-size: 0.92rem; color: var(--color-text-sub);">
-              Aulas progressivas adaptadas em tempo real aos seus pontos de melhoria.
-            </p>
-          </div>
-        </div>
-
-        <div id="level-tabs" style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: var(--spacing-lg);"></div>
-
-        <div class="missions-list mission-grid"></div>
-      </div>
-    `;
-
-    this.setupLanguageAndMode();
-    this.setupFreeAndErrorLessons();
-    this.renderLevelTabs();
-    this.renderLessons();
+        <div class="study-notice" role="status"></div>
+        <div id="study-content" aria-busy="true"><div class="skeleton"></div></div>
+      </div>`;
+    this.content = this.querySelector('#study-content');
+    this.refreshMode();
+    this.addEventListener('click', this.handleClick);
+    this.loadData();
   }
 
-  renderInsightsSkeleton() {
-    const panel = this.querySelector('#ai-insights-panel');
-    if (!panel) return;
-    panel.innerHTML = `
-      <div class="glass-panel" style="padding: var(--spacing-lg);">
-        <div class="skeleton" style="width: 45%; height: 14px; margin-bottom: 12px;"></div>
-        <div class="skeleton" style="width: 65%; height: 26px; margin-bottom: 16px;"></div>
-        <div class="skeleton" style="width: 100%; height: 12px; margin-bottom: 12px;"></div>
-        <div class="skeleton" style="width: 85%; height: 14px;"></div>
-      </div>
-      <div class="glass-panel" style="padding: var(--spacing-lg);">
-        <div class="skeleton" style="width: 40%; height: 14px; margin-bottom: 12px;"></div>
-        <div class="skeleton" style="width: 75%; height: 22px; margin-bottom: 14px;"></div>
-        <div class="skeleton" style="width: 100%; height: 54px;"></div>
-      </div>
-    `;
-  }
-
-  setupLanguageAndMode() {
-    const toSelect = this.querySelector('#to-lang');
-    const fromSelect = this.querySelector('#from-lang');
-
-    const savedTo = localStorage.getItem('immergo_language');
-    const savedFrom = localStorage.getItem('immergo_from_language');
-
-    if (savedTo) {
-      toSelect.value = savedTo;
-    } else {
-      const en = Array.from(toSelect.options).find(o => o.text.includes('English'));
-      if (en) toSelect.value = en.text;
+  async loadData() {
+    const topic = this.querySelector('#free-topic-input')?.value;
+    const query = this.search?.value;
+    this.content.setAttribute('aria-busy', 'true');
+    this.notice('Carregando seu progresso…');
+    const history = this.section === 'history';
+    const [progress, cards] = await Promise.allSettled(history
+      ? [load('/api/lessons/history?limit=100')]
+      : [load('/api/lessons/profile'), load('/api/flashcards/due?limit=1')]);
+    if (!this.isConnected) return;
+    this.profile = history ? progress.value?.profile : progress.value;
+    this.history = progress.value?.history || [];
+    this.deck = cards?.value;
+    if (!levels.includes(this.level)) {
+      this.level = levels.includes(this.profile?.current_level) ? this.profile.current_level : 'A2';
     }
-
-    if (savedFrom) {
-      fromSelect.value = savedFrom;
-    } else {
-      const pt = Array.from(fromSelect.options).find(o => o.text.includes('Portuguese'));
-      if (pt) fromSelect.value = pt.text;
-    }
-
-    fromSelect.addEventListener('change', () => {
-      localStorage.setItem('immergo_from_language', fromSelect.value);
-    });
-    toSelect.addEventListener('change', () => {
-      localStorage.setItem('immergo_language', toSelect.value);
-    });
-
-    const modeTeacher = this.querySelector('#mode-teacher');
-    const modeImmersive = this.querySelector('#mode-immersive');
-    let currentMode = localStorage.getItem('immergo_mode') || 'preply_tutor';
-    if (currentMode === 'immergo_teacher') currentMode = 'preply_tutor';
-
-    const updateModeUI = () => {
-      [modeTeacher, modeImmersive].forEach(btn => {
-        btn.style.background = 'var(--color-surface-elevated)';
-        btn.style.color = 'var(--color-text-sub)';
-        btn.style.border = 'var(--glass-border)';
-      });
-      const activeBtn = currentMode === 'immergo_immersive' ? modeImmersive : modeTeacher;
-      activeBtn.style.background = 'var(--color-accent-primary)';
-      activeBtn.style.color = '#ffffff';
-      activeBtn.style.border = '1px solid var(--color-accent-primary)';
-    };
-
-    modeTeacher.addEventListener('click', () => {
-      currentMode = 'preply_tutor';
-      localStorage.setItem('immergo_mode', currentMode);
-      updateModeUI();
-    });
-    modeImmersive.addEventListener('click', () => {
-      currentMode = 'immergo_immersive';
-      localStorage.setItem('immergo_mode', currentMode);
-      updateModeUI();
-    });
-    localStorage.setItem('immergo_mode', currentMode);
-    updateModeUI();
-  }
-
-  setupFreeAndErrorLessons() {
-    const input = this.querySelector('#free-topic-input');
-    const freeBtn = this.querySelector('#start-free-lesson-btn');
-    const errorReviewBtn = this.querySelector('#start-error-review-btn');
-    const flashcardsBtn = this.querySelector('#open-flashcards-btn');
-
-    flashcardsBtn?.addEventListener('click', () => {
-      this.dispatchEvent(new CustomEvent('navigate', {
-        bubbles: true,
-        detail: { view: 'flashcards' },
-      }));
-    });
-
-    this.querySelectorAll('.topic-chip').forEach(chip => {
-      chip.addEventListener('click', () => {
-        input.value = chip.dataset.topic;
-        input.focus();
-      });
-    });
-
-    const startFree = () => {
-      const topic = (input.value || '').trim() || 'Everyday English Conversation & Fluency';
-      this.launchLesson({
-        id: `free-${Date.now()}`,
-        level: this.selectedLevel,
-        order: 0,
-        module: 'Open Conversation',
-        title: `Free Topic: ${topic}`,
-        methodology: 'CLT',
-        grammar_focus: 'Adaptive to your CEFR level & recurring weak areas',
-        communicative_function: `Natural 1-on-1 conversation about ${topic}`,
-        vocabulary_focus: `Topic vocabulary for: ${topic}`,
-        pronunciation_focus: 'Natural rhythm, stress & connected speech',
-        desc: `Prática aberta 1-on-1 focada em: ${topic}`,
-        warmup_prompt: `Let's warm up briefly and dive into "${topic}".`,
-        roleplay_scenario: `Interactive Preply session exploring "${topic}" with real-world follow-up questions.`,
-        target_role: 'Preply English Tutor',
-        is_free_topic: true,
-        custom_topic: topic,
-        objectives: [
-          `Speak naturally about "${topic}" (70–80% student talking time)`,
-          'Practice targeted corrections from your adaptive profile',
-          'Wrap up with concrete feedback & homework'
-        ]
-      });
-    };
-
-    freeBtn.addEventListener('click', startFree);
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') startFree();
-    });
-
-    errorReviewBtn.addEventListener('click', () => {
-      const weakAreas = (this.profile?.top_weak_areas || []).slice(0, 4).map(w => w.area);
-      const focusSummary = weakAreas.length ? weakAreas.join(', ') : 'past tenses, prepositions & fluency';
-      this.launchLesson({
-        id: `review-${Date.now()}`,
-        level: this.profile?.estimated_level || this.selectedLevel,
-        order: 0,
-        module: 'Targeted Error Review',
-        title: 'Revisão Focada nos Meus Erros',
-        methodology: 'PPP',
-        grammar_focus: `Spaced-repetition drill on: ${focusSummary}`,
-        communicative_function: 'Self-correction and mastery of recurring mistakes',
-        vocabulary_focus: 'Natural phrasing replacements for past mistakes',
-        pronunciation_focus: 'Clear endings & natural phrasing',
-        desc: `Sessão intensiva para corrigir e consolidar: ${focusSummary}`,
-        warmup_prompt: 'Ready for a quick targeted review of your recent speaking focus areas?',
-        roleplay_scenario: `Structured 1-on-1 drill & mini-roleplay specifically targeting: ${focusSummary}`,
-        target_role: 'Preply English Tutor',
-        is_error_review: true,
-        objectives: [
-          'Review 2–3 exact sentences from your recent lessons',
-          'Practice natural replacements in spontaneous speech',
-          'Confirm mastery with zero repeated slips'
-        ]
-      });
-    });
-  }
-
-  renderAiInsightsPanel() {
-    const panel = this.querySelector('#ai-insights-panel');
-    if (!panel) return;
-
-    const total = this.profile?.total_lessons || 0;
-    const avg = this.profile?.average_score || 0;
-    const estLevel = this.profile?.estimated_level || 'A2';
-    const subscore = Math.max(0, Math.min(100, Number(this.profile?.estimated_subscore ?? 25)));
-    const reasoning = this.profile?.level_reasoning || 'Conclua sua primeira aula para a IA estimar seu nível CEFR e montar seu plano adaptativo.';
-    const weakAreas = this.profile?.top_weak_areas || [];
-    const mistakes = this.profile?.detailed_mistakes || [];
-    const cefrSteps = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
-
-    panel.innerHTML = `
-      <!-- Left: AI-Estimated CEFR Level & Stats -->
-      <div class="glass-panel" style="padding: var(--spacing-lg); display: flex; flex-direction: column; justify-content: space-between; gap: 14px;">
-        <div>
-          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 12px;">
-            <div>
-              <span style="font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.8px; color: var(--color-text-muted); font-weight: 700;">Nível Estimado pela IA</span>
-              <h3 style="margin: 2px 0 0 0; font-size: 1.45rem; color: var(--color-accent-secondary);">
-                CEFR ${estLevel} <span style="font-size: 0.95rem; color: var(--color-text-sub); font-weight: 600;">(${subscore}/100)</span>
-              </h3>
-            </div>
-            <div style="display: flex; gap: 12px; text-align: right;">
-              <div>
-                <span style="font-size: 0.7rem; text-transform: uppercase; color: var(--color-text-muted); display: block;">Aulas</span>
-                <strong style="font-size: 1.05rem;">${total}</strong>
-              </div>
-              <div>
-                <span style="font-size: 0.7rem; text-transform: uppercase; color: var(--color-text-muted); display: block;">Média</span>
-                <strong style="font-size: 1.05rem; color: var(--color-warning);">${avg ? `${avg} ★` : '—'}</strong>
-              </div>
-            </div>
-          </div>
-
-          <div style="width: 100%; height: 10px; border-radius: 999px; background: var(--color-surface-elevated); overflow: hidden; margin-bottom: 8px;">
-            <div style="width: ${subscore}%; height: 100%; background: linear-gradient(90deg, var(--color-success), var(--color-accent-secondary)); border-radius: 999px; transition: width 0.5s ease;"></div>
-          </div>
-
-          <div style="display: flex; justify-content: space-between; font-size: 0.75rem; font-weight: 700; color: var(--color-text-muted); margin-bottom: 12px;">
-            ${cefrSteps.map(s => `<span style="${s === estLevel ? 'color: var(--color-accent-secondary); font-weight: 900;' : ''}">${s}</span>`).join('')}
-          </div>
-
-          <p style="margin: 0; font-size: 0.88rem; color: var(--color-text-sub); line-height: 1.5;">${reasoning}</p>
-        </div>
-
-        <div style="display: flex; justify-content: flex-end;">
-          <button id="toggle-history-btn" class="btn-secondary" style="font-size: 0.82rem; padding: 7px 14px;">
-            ${this.showHistory ? 'Ocultar Histórico' : `Ver Histórico de Feedback (${total})`}
-          </button>
-        </div>
-      </div>
-
-      <!-- Right: Where You Need to Improve -->
-      <div class="glass-panel" style="padding: var(--spacing-lg); border-left: 4px solid var(--color-danger); display: flex; flex-direction: column; gap: 12px;">
-        <div style="display: flex; justify-content: space-between; align-items: center;">
-          <div>
-            <span style="font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.8px; color: var(--color-danger); font-weight: 700;">Diagnóstico Contínuo</span>
-            <h3 style="margin: 2px 0 0 0; font-size: 1.25rem;">Onde Você Precisa Melhorar</h3>
-          </div>
-        </div>
-
-        ${weakAreas.length ? `
-          <div style="display: flex; flex-wrap: wrap; gap: 6px;">
-            ${weakAreas.slice(0, 6).map(w => `
-              <span style="font-size: 0.74rem; padding: 4px 10px; border-radius: 999px; background: var(--color-warning-bg); color: var(--color-warning); font-weight: 700;">
-                #${w.area} (${w.count}x)
-              </span>
-            `).join('')}
-          </div>
-        ` : ''}
-
-        ${mistakes.length ? `
-          <div style="display: flex; flex-direction: column; gap: 8px; max-height: 210px; overflow-y: auto; padding-right: 4px;">
-            ${mistakes.slice(0, 3).map(m => `
-              <div style="padding: 10px 12px; border-radius: var(--radius-sm); background: var(--color-surface-elevated); font-size: 0.84rem;">
-                <div style="color: var(--color-danger); text-decoration: line-through; margin-bottom: 2px;">"${m.quote || ''}"</div>
-                <div style="color: var(--color-success); font-weight: 700; margin-bottom: 3px;">➔ "${m.correction || ''}"</div>
-                ${m.explanation ? `<div style="color: var(--color-text-sub); font-size: 0.8rem; line-height: 1.4;">${m.explanation}</div>` : ''}
-              </div>
-            `).join('')}
-          </div>
-        ` : `<p style="margin: 0; font-size: 0.88rem; color: var(--color-text-sub);">Seus erros exatos e correções naturais aparecerão aqui após sua próxima aula.</p>`}
-      </div>
-    `;
-
-    const toggleBtn = panel.querySelector('#toggle-history-btn');
-    if (toggleBtn) {
-      toggleBtn.addEventListener('click', () => {
-        this.showHistory = !this.showHistory;
-        this.renderAiInsightsPanel();
-        this.renderHistoryPanel();
-      });
-    }
-
-    const fcBtn = this.querySelector('#open-flashcards-btn');
-    if (fcBtn) {
-      fcBtn.innerHTML = this.flashcardsDueCount > 0
-        ? `🃏 Revisar seus erros aqui (${this.flashcardsDueCount})`
-        : `🃏 Revisar seus erros aqui`;
-    }
-  }
-
-  renderHistoryPanel() {
-    const panel = this.querySelector('#history-panel');
-    if (!panel) return;
-    if (!this.showHistory) {
-      panel.style.display = 'none';
-      return;
-    }
-    panel.style.display = 'block';
-
-    if (!this.history.length) {
-      panel.innerHTML = `
-        <div class="glass-panel" style="padding: var(--spacing-lg); text-align: center; color: var(--color-text-sub);">
-          Nenhum log de aula encontrado ainda.
-        </div>
-      `;
-      return;
-    }
-
-    panel.innerHTML = `
-      <div class="glass-panel" style="padding: var(--spacing-lg); max-height: 380px; overflow-y: auto;">
-        <h3 style="margin: 0 0 var(--spacing-md) 0; font-size: 1.1rem;">📚 Histórico de Feedbacks</h3>
-        <div style="display: flex; flex-direction: column; gap: 10px;">
-          ${this.history.slice(0, 10).map(item => `
-            <div style="padding: 12px 14px; border-radius: var(--radius-md); background: var(--color-surface-elevated); border: var(--glass-border);">
-              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px;">
-                <div>
-                  <span style="font-size: 0.72rem; font-weight: 800; padding: 2px 8px; border-radius: 6px; background: rgba(var(--color-accent-primary-rgb), 0.2); color: var(--color-accent-secondary); margin-right: 8px;">${item.level}</span>
-                  <strong>${item.title}</strong>
-                </div>
-                <span style="font-weight: 700; color: var(--color-warning);">${'★'.repeat(item.score)}${'☆'.repeat(Math.max(0, 5 - item.score))}</span>
-              </div>
-              ${item.summary_note ? `<p style="margin: 4px 0 8px 0; font-size: 0.85rem; color: var(--color-text-sub);">${item.summary_note}</p>` : ''}
-              <div style="display: flex; flex-wrap: wrap; gap: 6px;">
-                ${(item.weak_areas || []).map(tag => `<span style="font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; background: var(--color-warning-bg); color: var(--color-warning);">#${tag}</span>`).join('')}
-              </div>
-            </div>
-          `).join('')}
-        </div>
-      </div>
-    `;
-  }
-
-  renderLevelTabs() {
-    const container = this.querySelector('#level-tabs');
-    if (!container) return;
-    const levels = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
-    const completedSet = new Set(this.profile?.completed_lesson_ids || []);
-
-    container.innerHTML = levels.map(lvl => {
-      const levelLessons = lessonsData.filter(l => l.level === lvl);
-      const doneCount = levelLessons.filter(l => completedSet.has(l.id)).length;
-      const isActive = this.selectedLevel === lvl;
-
-      return `
-        <button data-level="${lvl}" style="
-          padding: 10px 18px;
-          border-radius: var(--radius-md);
-          border: ${isActive ? '1px solid var(--color-accent-primary)' : 'var(--glass-border)'};
-          background: ${isActive ? 'var(--color-accent-primary)' : 'var(--color-surface)'};
-          color: ${isActive ? '#ffffff' : 'var(--color-text-main)'};
-          font-weight: 700;
-          font-size: 0.9rem;
-        ">
-          ${lvl} <span style="opacity: 0.85; font-size: 0.8rem; margin-left: 4px;">(${doneCount}/${levelLessons.length})</span>
-        </button>
-      `;
-    }).join('');
-
-    container.querySelectorAll('button[data-level]').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        this.selectedLevel = btn.dataset.level;
-        localStorage.setItem('preply_level', this.selectedLevel);
-        this.renderLevelTabs();
+    const missing = [!this.profile && 'o progresso', !history && !this.deck && 'os flashcards'].filter(Boolean);
+    this.notice(missing.length ? `Não foi possível carregar ${missing.join(' e ')}.` : '', true);
+    this.content.setAttribute('aria-busy', 'false');
+    if (history) this.renderHistory();
+    else {
+      this.renderDashboard();
+      if (topic) this.querySelector('#free-topic-input').value = topic;
+      if (query) {
+        this.search.value = query;
         this.renderLessons();
-        try {
-          await fetch('/api/lessons/profile/level', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ level: this.selectedLevel }),
-          });
-        } catch {
-          // Non-blocking
-        }
+      }
+    }
+  }
+
+  notice(message, retry = false) {
+    const notice = this.querySelector('.study-notice');
+    notice.textContent = message;
+    if (message && retry) notice.insertAdjacentHTML('beforeend', '<button data-action="retry">Tentar novamente</button>');
+  }
+
+  refreshMode() {
+    for (const button of this.querySelectorAll('[data-mode]')) {
+      button.setAttribute('aria-pressed', button.dataset.mode === this.preferences.mode);
+    }
+  }
+
+  handleClick = event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const { level, mode, lesson, record, topic, action } = button.dataset;
+    if (mode) {
+      this.preferences.mode = mode;
+      saveSetting('immergo_mode', mode);
+      this.refreshMode();
+    } else if (level && level !== this.level) {
+      this.selectLevel(level);
+    } else if (lesson) {
+      this.launch(lessons.find(item => item.id === lesson));
+    } else if (record) {
+      this.go({ view: 'summary', result: { ...this.history[Number(record)], fromHistory: true } });
+    } else if (topic) {
+      const input = this.querySelector('#free-topic-input');
+      input.value = topic;
+      input.focus();
+    } else if (action === 'retry') {
+      this.loadData();
+    } else if (action === 'review') {
+      const targeted = this.profile?.recent_needs_work?.length || this.profile?.top_weak_areas?.length;
+      this.launch(targeted ? reviewLesson(this.level, this.profile)
+        : conversationLesson(this.level, 'Everyday English Conversation & Fluency'));
+    } else if (action === 'clear') {
+      this.search.value = '';
+      this.renderLessons();
+      this.search.focus();
+    } else if (action) {
+      this.go({ view: action });
+    }
+  };
+
+  selectLevel(level) {
+    this.level = level;
+    saveSetting('preply_level', level);
+    this.search.value = '';
+    this.renderPath();
+    this.querySelector(`[data-level="${level}"]`).focus({ preventScroll: true });
+    // Preserve selection order when a student quickly explores several levels.
+    this.pendingSave = this.pendingSave.then(async () => {
+      const response = await fetch('/api/lessons/profile/level', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ level }),
+        signal: AbortSignal.timeout(6000),
       });
+      if (!response.ok) throw new Error();
+    }).catch(() => {
+      if (this.isConnected && this.level === level) this.notice('O nível escolhido ficou salvo apenas neste navegador.');
     });
+  }
+
+  go(detail) {
+    this.dispatchEvent(new CustomEvent('navigate', { bubbles: true, detail }));
+  }
+
+  launch(mission) {
+    if (mission) this.go({ view: 'chat', mission, ...this.preferences });
+  }
+
+  renderDashboard() {
+    this.content.innerHTML = `
+      <div class="study-grid">
+        <section class="featured" aria-label="Aula em destaque"></section>
+        <section id="progress" class="study-panel"></section>
+        <section class="curriculum" aria-label="Trilha de estudos">
+          <div class="section-heading">
+            <h2>Trilha de estudos</h2>
+            <label class="search-box">${icon('search', 17)}
+              <input id="search" type="search" placeholder="Buscar neste nível" aria-label="Buscar aulas neste nível">
+            </label>
+          </div>
+          <div id="level-tabs" role="group" aria-label="Nível da trilha"></div>
+          <div class="missions-list"></div>
+        </section>
+        <aside class="practice-tools">
+          <section class="study-panel">
+            <h2><span class="tile violet">${icon('microphone', 21)}</span>Conversação livre</h2>
+            <p>Escolha um cenário ou proponha um tema para praticar com o tutor.</p>
+            <div class="chips">
+              ${topics.map(([label, topic]) => `<button data-topic="${esc(topic)}">${label}</button>`).join('')}
+            </div>
+            <form id="free-form">
+              <input id="free-topic-input" maxlength="200" placeholder="Seu tema de conversa" aria-label="Tema da conversa">
+              <button id="start-free-lesson-btn" title="Abrir conversa" aria-label="Abrir conversa">${icon('right')}</button>
+            </form>
+          </section>
+          ${this.focusPanel()}
+          <details class="study-panel lesson-guide">
+            <summary>Como funciona a aula?</summary>
+            <p>No modo Tutor, você faz um aquecimento, aprende uma estrutura e pratica em uma situação real. Em Imersão, a conversa acontece só no idioma escolhido.</p>
+            <p>Você fala a maior parte do tempo. O tutor adapta o vocabulário ao seu nível e retoma suas frases com correções naturais, sem interromper seu raciocínio.</p>
+            <p>No final, reveja o feedback, a tarefa de cinco minutos e os cartões de revisão.</p>
+          </details>
+        </aside>
+      </div>`;
+    this.search = this.querySelector('#search');
+    this.search.oninput = () => this.renderLessons();
+    this.querySelector('#free-form').onsubmit = event => {
+      event.preventDefault();
+      const topic = this.querySelector('#free-topic-input').value.trim() || 'Everyday English Conversation & Fluency';
+      this.launch(conversationLesson(this.level, topic));
+    };
+    this.renderPath();
+  }
+
+  renderPath() {
+    this.path = learningPath(lessons, this.level, this.profile?.completed_lesson_ids);
+    const { lessons: current, count, next } = this.path;
+    const featured = next || current[0];
+    const total = this.profile?.total_lessons;
+    const due = Number(this.deck?.due_count || 0);
+    const percentage = Math.round(100 * count / current.length);
+    this.querySelector('.featured').innerHTML = `
+      <div class="lesson-kicker">
+        <span>${!this.profile ? 'Aula em destaque' : next ? 'Próxima aula' : 'Nível concluído'}</span>
+        ${this.level} · Aula ${number(featured.order)}
+      </div>
+      <h2 lang="en">${esc(featured.title)}</h2>
+      <p lang="en">${esc(featured.desc)}</p>
+      <button id="start-btn" data-lesson="${featured.id}">${icon(next ? 'play' : 'repeat', 16)} ${next ? 'Começar aula' : 'Revisar nível'}</button>`;
+
+    this.querySelector('#progress').innerHTML = `
+      <div class="section-heading">
+        <h2>Seu progresso</h2>
+        <button data-action="history" class="text-link" id="toggle-history-btn">Histórico ${icon('chevron', 15)}</button>
+      </div>
+      <div class="path-stats">
+        <div class="progress-ring" style="--progress: ${percentage}%"><span>${this.level}</span></div>
+        <div>
+          <strong>${this.profile ? `${count} de ${current.length} aulas` : 'Nível selecionado'}</strong>
+          <span>${this.profile ? `${percentage}% da trilha ${this.level}` : this.level}</span>
+          ${this.profile?.level_reasoning ? `<span class="cefr-estimate">Estimativa CEFR ${esc(this.profile.estimated_level)} · ${esc(this.profile.estimated_subscore)}/100</span>` : ''}
+        </div>
+      </div>
+      <div class="study-stats">
+        <div>${icon('book', 17)} <b>${total ?? '—'}</b> ${total === 1 ? 'aula feita' : 'aulas feitas'}</div>
+        <div>${icon('star', 17)} ${total ? `<b>${score(this.profile.average_score)}</b> de média` : 'Sem média'}</div>
+      </div>
+      <button class="review-link" data-action="flashcards" id="open-flashcards-btn">
+        ${icon('cards')} ${due ? `${due} ${due === 1 ? 'cartão para revisar' : 'cartões para revisar'}` : due === 0 && this.deck?.total_cards ? 'Revisões em dia' : 'Ver flashcards'}
+        ${icon('right', 17)}
+      </button>`;
+
+    this.querySelector('#level-tabs').innerHTML = levels.map(level => {
+      const path = learningPath(lessons, level, this.profile?.completed_lesson_ids);
+      return `<button data-level="${level}" aria-pressed="${level === this.level}">
+        ${level} <small>${this.profile ? `${path.count}/${path.lessons.length}` : ''}</small>
+      </button>`;
+    }).join('');
+    this.renderLessons();
   }
 
   renderLessons() {
-    const listContainer = this.querySelector('.missions-list');
-    if (!listContainer) return;
-    listContainer.innerHTML = '';
-
-    const completedSet = new Set(this.profile?.completed_lesson_ids || []);
-    const lessons = lessonsData
-      .filter(l => l.level === this.selectedLevel)
-      .sort((a, b) => a.order - b.order);
-
-    lessons.forEach(lesson => {
-      const isCompleted = completedSet.has(lesson.id);
-      const card = document.createElement('div');
-      card.className = 'card mission-card';
-      card.style.cursor = 'pointer';
-      if (isCompleted) {
-        card.style.borderColor = 'rgba(34, 197, 94, 0.45)';
-      }
-
-      card.innerHTML = `
-        <div style="margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-          <span style="
-            background: rgba(var(--color-accent-primary-rgb), 0.18);
-            color: var(--color-accent-secondary);
-            padding: 4px 10px;
-            border-radius: var(--radius-sm);
-            font-size: 0.74rem;
-            font-weight: 800;
-          ">${lesson.level} • Aula ${lesson.order}</span>
-          <div style="display: flex; gap: 6px; align-items: center;">
-            ${isCompleted ? `<span style="font-size: 0.75rem; font-weight: 700; color: var(--color-success);">✓ Concluída</span>` : ''}
-            <span style="font-size: 0.72rem; padding: 3px 8px; border-radius: 6px; background: var(--color-surface-elevated); color: var(--color-text-sub); font-weight: 700;">${lesson.methodology}</span>
-          </div>
-        </div>
-        <div style="margin-bottom: 4px; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.8px; color: var(--color-text-muted); font-weight: 700;">
-          ${lesson.module || 'Core Module'}
-        </div>
-        <h3 style="margin: 0 0 8px 0; font-size: 1.15rem; line-height: 1.3;">${lesson.title}</h3>
-        <p style="margin: 0 0 12px 0; font-size: 0.88rem; color: var(--color-text-sub); line-height: 1.45;">${lesson.desc}</p>
-        <div style="margin-top: auto; padding-top: 10px; border-top: var(--glass-border); font-size: 0.78rem; color: var(--color-accent-secondary); font-weight: 600;">
-          Foco: ${lesson.grammar_focus}
-        </div>
-      `;
-
-      card.addEventListener('click', () => this.launchLesson(lesson));
-      listContainer.appendChild(card);
-    });
+    const { lessons: current, completed, next } = this.path;
+    this.querySelector('.missions-list').innerHTML = current
+      .filter(lesson => matchesLesson(lesson, this.search.value))
+      .map(lesson => {
+        const done = completed.has(lesson.id);
+        const active = next === lesson && this.profile;
+        return `
+          <button class="mission-card ${done ? 'done' : active ? 'next' : ''}" data-lesson="${lesson.id}">
+            <span class="lesson-order">${done ? icon('check', 19) : number(lesson.order)}</span>
+            <span class="lesson-copy" lang="en">
+              <strong>${esc(lesson.title)}</strong>
+              <span>${esc(lesson.grammar_focus)}</span>
+            </span>
+            <span class="method">${done ? 'Concluída' : esc(lesson.methodology)}</span>
+            ${icon('chevron', 18)}
+          </button>`;
+      }).join('') || `<div class="study-panel no-results" role="status">
+        Nenhuma aula encontrada em ${this.level}. <button data-action="clear" class="text-link">Limpar busca</button>
+      </div>`;
   }
 
-  launchLesson(lesson) {
-    const toSelect = this.querySelector('#to-lang');
-    const fromSelect = this.querySelector('#from-lang');
-    const selectedToLang = toSelect.value;
-    const selectedFromLang = fromSelect.value;
-    const selectedMode = localStorage.getItem('immergo_mode') || 'preply_tutor';
+  focusPanel() {
+    const profile = this.profile;
+    const mistakes = (profile?.detailed_mistakes || []).slice(0, 3);
+    const hasPractice = profile?.recent_needs_work?.length || profile?.top_weak_areas?.length;
+    return `
+      <section class="study-panel focus">
+        <h2><span class="tile amber">${icon('target', 21)}</span>Prática focada</h2>
+        ${hasPractice ? `
+          <div class="chips">${profile.top_weak_areas.slice(0, 5).map(({ area, count }) =>
+            `<span>${esc(area)} · ${esc(count)}×</span>`).join('')}</div>
+          ${mistakes.map(({ quote, correction, explanation }) => `
+            <details>
+              <summary><s lang="en">${esc(quote)}</s><strong lang="en">${esc(correction)}</strong></summary>
+              <p>${esc(explanation)}</p>
+            </details>`).join('')}
+        ` : '<p>Após as aulas, suas correções aparecem aqui para você praticar em voz alta.</p>'}
+        <button id="start-error-review-btn" class="btn-secondary" data-action="review">
+          ${icon('bars', 18)} ${hasPractice ? 'Praticar correções' : 'Treinar fluência'}
+        </button>
+      </section>`;
+  }
 
-    localStorage.setItem('immergo_language', selectedToLang);
-    localStorage.setItem('immergo_from_language', selectedFromLang);
-
-    this.dispatchEvent(new CustomEvent('navigate', {
-      bubbles: true,
-      detail: {
-        view: 'chat',
-        mission: lesson,
-        language: selectedToLang,
-        fromLanguage: selectedFromLang,
-        mode: selectedMode,
-      }
-    }));
+  renderHistory() {
+    const profile = this.profile;
+    const hasEstimate = Boolean(profile?.level_reasoning || this.history.some(item => item.estimated_cefr));
+    const date = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'medium', timeStyle: 'short' });
+    const formatDate = value => Number.isFinite(Date.parse(value)) ? date.format(new Date(value)) : 'Data indisponível';
+    this.content.innerHTML = `
+      <div class="study-grid">
+        <section class="curriculum">
+          ${this.history.length ? `
+            <p>${this.history.length < profile.total_lessons ? 'Últimas 100 aulas. ' : ''}Abra uma aula para rever o feedback e a tarefa.</p>
+            <div class="missions-list">
+              ${this.history.map((item, index) => `
+                <button class="mission-card" data-record="${index}">
+                  <span class="lesson-order">${esc(item.level)}</span>
+                  <span class="lesson-copy">
+                    <strong>${esc(item.title)}</strong>
+                    <span>${esc(formatDate(item.created_at))} · ${esc(item.mode === 'immergo_immersive' ? 'Imersão' : 'Tutor 1 a 1')}</span>
+                  </span>
+                  <span class="history-score">${icon('star', 16)} ${score(item.score)}</span>
+                  ${icon('chevron', 18)}
+                </button>`).join('')}
+            </div>` : `
+            <div class="study-panel">
+              <h2>${profile ? 'Sua primeira aula começa aqui' : 'Histórico indisponível'}</h2>
+              <p>${profile ? 'Conclua uma aula por voz para ver seu feedback e acompanhar sua evolução.' : 'Tente carregar o histórico novamente.'}</p>
+              <button class="btn-primary" data-action="missions">Ver aulas</button>
+            </div>`}
+        </section>
+        <aside class="practice-tools">
+          <section class="study-panel">
+            <h2><span class="tile">${icon('trend')}</span>Nível estimado</h2>
+            ${hasEstimate ? `<strong>CEFR ${esc(profile.estimated_level)} · ${esc(profile.estimated_subscore)}/100</strong>` : ''}
+            <p>${esc(profile?.level_reasoning || (hasEstimate ? 'Estimativa baseada nas aulas avaliadas.' : 'Sua estimativa CEFR aparece após a primeira avaliação de nível.'))}</p>
+          </section>
+          ${this.focusPanel()}
+        </aside>
+      </div>`;
   }
 }
 

@@ -1,371 +1,380 @@
+import { escapeHtml } from '../lib/html.js';
+
+const ratings = [
+  ['again', 'Errei'],
+  ['hard', 'Difícil'],
+  ['good', 'Bom'],
+  ['easy', 'Fácil'],
+];
+
+function formatInterval(seconds) {
+  if (!Number.isFinite(seconds)) return '';
+  if (seconds < 86400) return `${Math.ceil(seconds / 60)} min`;
+  const days = seconds / 86400;
+  return `${days} ${days === 1 ? 'dia' : 'dias'}`;
+}
+
 class ViewFlashcards extends HTMLElement {
   constructor() {
     super();
-    this.dueCards = [];
-    this.totalCards = 0;
-    this.dueCount = 0;
-    this.masteredCount = 0;
-    this.currentIndex = 0;
-    this.isFlipped = false;
-    this.isLoading = true;
-    this.isGenerating = false;
+    this.deck = null;
     this.reviewedInSession = 0;
-    this._keyHandler = null;
+    this.isFlipped = false;
+    this.pending = null;
+    this.error = '';
+    this.onKeyDown = this.onKeyDown.bind(this);
   }
 
-  async connectedCallback() {
-    this.render();
-    await this.loadCards(true);
-    this._keyHandler = (e) => {
-      if (e.code === 'Space' && this.dueCards[this.currentIndex]) {
-        e.preventDefault();
-        this.flipCard();
-      } else if (this.isFlipped && ['1', '2', '3', '4'].includes(e.key)) {
-        const ratings = ['again', 'hard', 'good', 'easy'];
-        this.submitReview(ratings[Number(e.key) - 1]);
-      }
-    };
-    window.addEventListener('keydown', this._keyHandler);
-  }
-
-  disconnectedCallback() {
-    if (this._keyHandler) {
-      window.removeEventListener('keydown', this._keyHandler);
-      this._keyHandler = null;
-    }
-  }
-
-  async loadCards(autoGenerateIfEmpty = false) {
-    this.isLoading = true;
-    this.render();
-    try {
-      const res = await fetch('/api/flashcards/due');
-      if (res.ok) {
-        const data = await res.json();
-        this.dueCards = data.due_cards || [];
-        this.totalCards = data.total_cards || 0;
-        this.dueCount = data.due_count || 0;
-        this.masteredCount = data.mastered_count || 0;
-        if (autoGenerateIfEmpty && this.totalCards === 0) {
-          await this.generateCards();
-          return;
-        }
-      }
-    } catch (e) {
-      console.error('Failed to load flashcards:', e);
-    } finally {
-      this.isLoading = false;
-      this.currentIndex = 0;
-      this.isFlipped = false;
-      this.render();
-    }
-  }
-
-  async generateCards() {
-    this.isGenerating = true;
-    this.render();
-    try {
-      const res = await fetch('/api/flashcards/generate', { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
-        this.dueCards = data.due_cards || [];
-        this.totalCards = data.total_cards || 0;
-        this.dueCount = data.due_count || 0;
-        this.masteredCount = data.mastered_count || 0;
-        this.currentIndex = 0;
-        this.isFlipped = false;
-      }
-    } catch (e) {
-      console.error('Failed to generate flashcards:', e);
-    } finally {
-      this.isGenerating = false;
-      this.isLoading = false;
-      this.render();
-    }
-  }
-
-  flipCard() {
-    if (!this.dueCards[this.currentIndex]) return;
-    this.isFlipped = !this.isFlipped;
-    const inner = this.querySelector('.flashcard-inner');
-    const ratingBar = this.querySelector('#rating-bar');
-    const flipHint = this.querySelector('#flip-hint');
-    if (inner) inner.classList.toggle('is-flipped', this.isFlipped);
-    if (ratingBar) ratingBar.style.display = this.isFlipped ? 'grid' : 'none';
-    if (flipHint) flipHint.style.display = this.isFlipped ? 'none' : 'block';
-  }
-
-  speakAnswer(text) {
-    if (!('speechSynthesis' in window) || !text) return;
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = 'en-US';
-    u.rate = 0.95;
-    window.speechSynthesis.speak(u);
-  }
-
-  async submitReview(rating) {
-    const card = this.dueCards[this.currentIndex];
-    if (!card) return;
-
-    try {
-      const res = await fetch(`/api/flashcards/${card.id}/review`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rating }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        this.dueCards = data.due_cards || [];
-        this.totalCards = data.total_cards || 0;
-        this.dueCount = data.due_count || 0;
-        this.masteredCount = data.mastered_count || 0;
-        this.reviewedInSession += 1;
-        this.currentIndex = 0;
-        this.isFlipped = false;
-        this.render();
-      }
-    } catch (e) {
-      console.error('Failed to submit review:', e);
-    }
-  }
-
-  render() {
-    const card = this.dueCards[this.currentIndex];
-
+  connectedCallback() {
     this.innerHTML = `
       <style>
         .fc-shell {
           max-width: 820px;
           margin: 0 auto;
-          padding: 12px 24px 48px 24px;
-          display: flex;
-          flex-direction: column;
-          gap: 16px;
+          padding: 12px clamp(16px, 4vw, 24px) calc(40px + env(safe-area-inset-bottom));
+          overflow-wrap: anywhere;
         }
-
-        .fc-topbar {
+        .fc-shell button { min-height: 44px; }
+        .fc-shell button:disabled { opacity: .65; cursor: wait; }
+        .fc-row {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          gap: 12px;
+          gap: 10px;
           flex-wrap: wrap;
         }
-
-        .flashcard-scene {
-          perspective: 1100px;
-          width: 100%;
-          min-height: 300px;
-          cursor: pointer;
+        .fc-shell h1 { margin: 24px 0 8px; font-size: clamp(1.45rem, 4vw, 1.9rem); }
+        .fc-stats {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 4px 20px;
+          color: var(--color-text-sub);
+          font-size: .9rem;
+          font-variant-numeric: tabular-nums;
         }
-
-        .flashcard-inner {
+        .fc-stats strong { color: var(--color-text-main); }
+        .fc-stats > strong { color: var(--color-accent-secondary); }
+        .fc-status {
+          min-height: 1.6em;
+          margin: 8px 0;
+          color: var(--color-text-sub);
+          font-size: .9rem;
+        }
+        .fc-status.is-error { color: var(--color-text-main); font-weight: 700; }
+        .fc-card, .fc-empty {
           position: relative;
-          width: 100%;
-          min-height: 300px;
-          transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
-          transform-style: preserve-3d;
+          padding: clamp(18px, 4vw, 32px);
+          text-align: center;
         }
-
-        .flashcard-inner.is-flipped {
-          transform: rotateY(180deg);
+        .fc-card .fc-row {
+          color: var(--color-text-sub);
+          font-size: .83rem;
+          text-align: start;
         }
-
-        .flashcard-face {
-          position: absolute;
-          inset: 0;
-          backface-visibility: hidden;
-          -webkit-backface-visibility: hidden;
+        .fc-tag {
+          border-radius: var(--radius-full);
+          background: var(--color-surface-elevated);
+          color: var(--color-accent-secondary);
+          font-size: .8rem;
+          font-weight: 700;
+          padding: 5px 12px;
+        }
+        .fc-copy {
+          display: grid;
+          align-content: center;
+          gap: 12px;
+          min-height: 172px;
+          padding: 24px 0;
+        }
+        .fc-copy p { margin: 0; }
+        .fc-copy .fc-phrase {
+          font-size: clamp(1.2rem, 4vw, 1.55rem);
+          font-weight: 700;
+          color: var(--color-text-main);
+          line-height: 1.4;
+          white-space: pre-wrap;
+        }
+        .fc-copy .fc-phrase[lang="en"] { color: var(--color-accent-secondary); }
+        #flip-btn::after { content: ''; position: absolute; inset: 0; border-radius: var(--radius-lg); }
+        #speak-answer-btn { position: relative; z-index: 1; }
+        .fc-rating { border: 0; margin: 18px 0 0; padding: 0; min-width: 0; }
+        .fc-rating legend { text-align: center; margin: 0 auto 10px; color: var(--color-text-sub); }
+        .fc-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+        .rate-btn {
+          display: grid;
+          gap: 3px;
+          padding: 12px;
           background: var(--color-surface);
           border: var(--glass-border);
-          border-radius: var(--radius-lg);
-          padding: 28px;
-          box-shadow: var(--shadow-md);
-          display: flex;
-          flex-direction: column;
-          justify-content: space-between;
-        }
-
-        .flashcard-back {
-          transform: rotateY(180deg);
-          border-color: var(--color-accent-primary);
-        }
-
-        .rating-grid {
-          display: grid;
-          grid-template-columns: repeat(4, 1fr);
-          gap: 10px;
-        }
-
-        @media (max-width: 600px) {
-          .rating-grid { grid-template-columns: repeat(2, 1fr); }
-        }
-
-        .rate-btn {
-          padding: 12px 10px;
           border-radius: var(--radius-md);
           font-weight: 700;
-          font-size: 0.88rem;
-          display: flex;
-          flex-direction: column;
-          align-items: center;
-          gap: 2px;
-          border: var(--glass-border);
+          font-size: 1rem;
+          color: var(--color-text-main);
         }
-        .rate-again { background: var(--color-danger-bg); color: var(--color-danger); border-color: rgba(251, 113, 133, 0.35); }
-        .rate-hard { background: var(--color-warning-bg); color: var(--color-warning); border-color: rgba(245, 158, 11, 0.35); }
-        .rate-good { background: var(--color-success-bg); color: var(--color-success); border-color: rgba(34, 197, 94, 0.35); }
-        .rate-easy { background: rgba(var(--color-accent-primary-rgb), 0.2); color: var(--color-accent-secondary); border-color: var(--color-accent-primary); }
+        .rate-btn small { font-weight: 600; color: var(--color-text-sub); }
+        .rate-btn:hover { border-color: var(--color-accent-secondary); background: var(--color-surface-elevated); }
+        .rate-btn kbd, .fc-hint {
+          font: inherit;
+          font-size: .8rem;
+          border: var(--glass-border);
+          border-radius: 5px;
+          padding: 0 5px;
+          margin-right: 4px;
+        }
+        .fc-rating .rate-again { background: var(--color-danger-bg); }
+        .fc-rating .rate-hard { background: var(--color-warning-bg); }
+        .fc-rating .rate-good { background: var(--color-success-bg); }
+        .fc-rating .rate-easy { background: var(--color-surface-elevated); }
+        @media (max-width: 560px) {
+          .fc-grid { grid-template-columns: repeat(2, 1fr); }
+          .fc-shell .btn-secondary { padding-inline: 12px; }
+          .fc-copy { min-height: 140px; }
+        }
+        @media (pointer: coarse) { .fc-hint, .rate-btn kbd { display: none; } }
       </style>
-
-      <div class="fc-shell">
-        <div class="fc-topbar">
-          <button id="fc-back-btn" class="btn-secondary">← Voltar ao Dashboard</button>
-
-          <div style="display: flex; gap: 14px; align-items: center; flex-wrap: wrap;">
-            <span style="font-size: 0.85rem; color: var(--color-text-sub);">Para revisar: <strong style="color: var(--color-warning);">${this.dueCount}</strong></span>
-            <span style="font-size: 0.85rem; color: var(--color-text-sub);">Total: <strong>${this.totalCards}</strong></span>
-            <span style="font-size: 0.85rem; color: var(--color-text-sub);">Dominados: <strong style="color: var(--color-success);">${this.masteredCount}</strong></span>
-          </div>
-
-          <button id="fc-generate-btn" class="btn-secondary" ${this.isGenerating ? 'disabled' : ''}>
-            ${this.isGenerating ? '⏳ Gerando com IA...' : '✨ Gerar Novos Cards'}
-          </button>
-        </div>
-
-        <div class="glass-panel" style="padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-          <div>
-            <h2 style="margin: 0; font-size: 1.35rem;">🃏 Revisão Espaçada (Estilo Anki)</h2>
-            <p style="margin: 2px 0 0 0; font-size: 0.85rem; color: var(--color-text-sub);">
-              Flashcards criados pela IA a partir dos erros reais das suas aulas.
-            </p>
-          </div>
-          <span style="font-size: 0.82rem; font-weight: 700; color: var(--color-accent-secondary);">
-            Revisados hoje: ${this.reviewedInSession}
-          </span>
-        </div>
-
-        ${this.isLoading || this.isGenerating ? `
-          <div class="glass-panel" style="padding: 40px; text-align: center;">
-            <div class="skeleton" style="width: 60%; height: 22px; margin: 0 auto 14px auto;"></div>
-            <div class="skeleton" style="width: 85%; height: 32px; margin: 0 auto 14px auto;"></div>
-            <div class="skeleton" style="width: 40%; height: 16px; margin: 0 auto;"></div>
-          </div>
-        ` : card ? `
-          <div id="flashcard-scene" class="flashcard-scene" title="Clique para virar (ou Espaço)">
-            <div class="flashcard-inner ${this.isFlipped ? 'is-flipped' : ''}">
-              <!-- Front -->
-              <div class="flashcard-face">
-                <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-                  <span style="font-size: 0.74rem; font-weight: 800; padding: 3px 10px; border-radius: 999px; background: var(--color-warning-bg); color: var(--color-warning);">
-                    ${card.category} • #${card.weak_area}
-                  </span>
-                  <span style="font-size: 0.76rem; color: var(--color-text-muted);">
-                    Repetições: ${card.repetitions} • Intervalo: ${card.interval_days}d
-                  </span>
-                </div>
-
-                <div style="text-align: center; padding: 20px 10px;">
-                  <div style="font-size: 0.78rem; text-transform: uppercase; letter-spacing: 1px; color: var(--color-text-muted); margin-bottom: 10px;">Pergunta / Desafio</div>
-                  <div style="font-size: 1.35rem; font-weight: 700; line-height: 1.45; color: var(--color-text-main);">
-                    ${card.front}
-                  </div>
-                </div>
-
-                <div style="text-align: center; font-size: 0.82rem; color: var(--color-accent-secondary); font-weight: 700;">
-                  👆 Clique no card (ou pressione Espaço) para ver a resposta
-                </div>
-              </div>
-
-              <!-- Back -->
-              <div class="flashcard-face flashcard-back">
-                <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-                  <span style="font-size: 0.74rem; font-weight: 800; padding: 3px 10px; border-radius: 999px; background: var(--color-success-bg); color: var(--color-success);">
-                    Resposta Natural
-                  </span>
-                  <button id="speak-answer-btn" class="btn-secondary" style="padding: 4px 10px; font-size: 0.78rem;">🔊 Ouvir</button>
-                </div>
-
-                <div style="text-align: center; padding: 14px 10px;">
-                  <div style="font-size: 1.4rem; font-weight: 800; color: var(--color-success); margin-bottom: 12px; line-height: 1.4;">
-                    "${card.back_answer}"
-                  </div>
-                  ${card.back_explanation ? `
-                    <div style="font-size: 0.92rem; color: var(--color-text-sub); max-width: 600px; margin: 0 auto; line-height: 1.5;">
-                      ${card.back_explanation}
-                    </div>
-                  ` : ''}
-                </div>
-
-                <div style="text-align: center; font-size: 0.78rem; color: var(--color-text-muted);">
-                  Avalie o quanto foi fácil lembrar (atalhos: 1, 2, 3, 4)
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div id="flip-hint" style="text-align: center; display: ${this.isFlipped ? 'none' : 'block'};">
-            <button id="flip-btn" class="btn-primary" style="padding: 12px 32px;">Virar Flashcard</button>
-          </div>
-
-          <div id="rating-bar" class="rating-grid" style="display: ${this.isFlipped ? 'grid' : 'none'};">
-            <button class="rate-btn rate-again" data-rating="again">
-              <span>1 • Errei</span>
-              <span style="font-size: 0.74rem; opacity: 0.85;">Rever hoje (&lt; 1 min)</span>
-            </button>
-            <button class="rate-btn rate-hard" data-rating="hard">
-              <span>2 • Difícil</span>
-              <span style="font-size: 0.74rem; opacity: 0.85;">${card.repetitions === 0 ? '1 dia' : `${Math.max(1, Math.round(card.interval_days * 0.8))}d`}</span>
-            </button>
-            <button class="rate-btn rate-good" data-rating="good">
-              <span>3 • Bom</span>
-              <span style="font-size: 0.74rem; opacity: 0.85;">${card.repetitions === 0 ? '1 dia' : card.repetitions === 1 ? '6 dias' : `${Math.max(1, Math.round(card.interval_days * card.ease_factor))}d`}</span>
-            </button>
-            <button class="rate-btn rate-easy" data-rating="easy">
-              <span>4 • Fácil</span>
-              <span style="font-size: 0.74rem; opacity: 0.85;">${card.repetitions === 0 ? '4 dias' : `${Math.max(4, Math.round(card.interval_days * card.ease_factor * 1.3))}d`}</span>
-            </button>
-          </div>
-        ` : `
-          <div class="glass-panel" style="padding: 40px; text-align: center;">
-            <div style="font-size: 2.5rem; margin-bottom: 10px;">🎉</div>
-            <h3 style="margin-bottom: 8px;">Tudo revisado por hoje!</h3>
-            <p style="color: var(--color-text-sub); max-width: 480px; margin: 0 auto 20px auto;">
-              ${this.totalCards > 0
-                ? 'Você completou todos os flashcards agendados para agora. O algoritmo de revisão espaçada vai trazê-los de volta no momento ideal.'
-                : 'Conclua uma aula ou clique em "Gerar Novos Cards" para criar flashcards a partir do seu histórico.'}
-            </p>
-            <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
-              <button id="fc-empty-gen" class="btn-primary">✨ Gerar Novos Cards dos Meus Erros</button>
-              <button id="fc-empty-back" class="btn-secondary">Voltar às Aulas</button>
-            </div>
-          </div>
-        `}
-      </div>
+      <section class="fc-shell" aria-labelledby="fc-title">
+        <nav class="fc-row" aria-label="Revisão">
+          <button id="fc-back-btn" class="btn-secondary">← Voltar às aulas</button>
+          <button id="fc-generate-btn" class="btn-secondary">Gerar cartões</button>
+        </nav>
+        <h1 id="fc-title">Revisão espaçada</h1>
+        <div class="fc-stats"></div>
+        <p class="fc-status" role="status"></p>
+        <div id="fc-deck"></div>
+      </section>
     `;
 
-    this.querySelector('#fc-back-btn')?.addEventListener('click', () => {
-      this.dispatchEvent(new CustomEvent('navigate', { bubbles: true, detail: { view: 'missions' } }));
-    });
-    this.querySelector('#fc-empty-back')?.addEventListener('click', () => {
-      this.dispatchEvent(new CustomEvent('navigate', { bubbles: true, detail: { view: 'missions' } }));
-    });
-    this.querySelector('#fc-generate-btn')?.addEventListener('click', () => this.generateCards());
-    this.querySelector('#fc-empty-gen')?.addEventListener('click', () => this.generateCards());
+    this.querySelector('#fc-back-btn').onclick = () => this.dispatchEvent(
+      new CustomEvent('navigate', { bubbles: true, detail: { view: 'missions' } }),
+    );
+    this.querySelector('#fc-generate-btn').onclick = () => this.refresh('generate');
+    window.addEventListener('keydown', this.onKeyDown);
+    this.refresh('initial');
+  }
 
-    this.querySelector('#flashcard-scene')?.addEventListener('click', (e) => {
-      if (e.target.closest('#speak-answer-btn')) return;
+  disconnectedCallback() {
+    window.removeEventListener('keydown', this.onKeyDown);
+    clearTimeout(this.reloadTimer);
+    this.pending?.abort();
+    this.pending = null;
+    this.stopSpeech();
+  }
+
+  get card() {
+    return this.deck?.due_cards[0];
+  }
+
+  onKeyDown(event) {
+    if (!this.card || this.pending || this.error || event.defaultPrevented ||
+        event.repeat || event.isComposing || event.ctrlKey || event.altKey ||
+        event.metaKey || event.shiftKey || event.target.isContentEditable ||
+        event.target.closest?.('header, nav, dialog, input, textarea, select, a, [role="textbox"]')) return;
+
+    if (event.code === 'Space') {
+      // Let native buttons handle Space, including Play and rating controls.
+      if (event.target.closest?.('button, [role="button"]')) return;
+      event.preventDefault();
       this.flipCard();
-    });
-    this.querySelector('#flip-btn')?.addEventListener('click', () => this.flipCard());
-    this.querySelector('#speak-answer-btn')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (card) this.speakAnswer(card.back_answer);
-    });
+    } else if (this.isFlipped && /^[1-4]$/.test(event.key)) {
+      event.preventDefault();
+      this.refresh('review', ratings[Number(event.key) - 1][0]);
+    }
+  }
 
-    this.querySelectorAll('.rate-btn').forEach(btn => {
-      btn.addEventListener('click', () => this.submitReview(btn.dataset.rating));
+  async refresh(action, rating) {
+    if (this.pending) return;
+    if (action === 'review' && (!this.card || !this.isFlipped || this.error ||
+        !ratings.some(([key]) => key === rating))) return;
+
+    clearTimeout(this.reloadTimer);
+    this.stopSpeech();
+    const controller = new AbortController();
+    this.pending = controller;
+    const timeout = setTimeout(() => controller.abort(), action === 'generate' ? 90000 : 15000);
+    const status = this.querySelector('.fc-status');
+    const deckEl = this.querySelector('#fc-deck');
+    const generate = this.querySelector('#fc-generate-btn');
+    this.error = '';
+    status.classList.remove('is-error');
+    status.textContent = action === 'review' ? 'Salvando avaliação…'
+      : action === 'generate' ? 'Criando cartões com base nas suas aulas…' : 'Carregando cartões…';
+    generate.disabled = true;
+    deckEl.setAttribute('aria-busy', 'true');
+    deckEl.querySelectorAll('button').forEach(btn => { btn.disabled = true; });
+
+    let message = '';
+    try {
+      let path = '/api/flashcards/due';
+      const options = { signal: controller.signal };
+      if (action === 'review') {
+        path = `/api/flashcards/${this.card.id}/review`;
+        options.method = 'POST';
+        options.headers = { 'Content-Type': 'application/json' };
+        options.body = JSON.stringify({ rating });
+      } else if (action === 'generate') {
+        path = '/api/flashcards/generate';
+        if (this.preferences?.fromLanguage) {
+          path += '?native_language=' + encodeURIComponent(this.preferences.fromLanguage);
+        }
+        options.method = 'POST';
+      }
+      const response = await fetch(path, options);
+      if (!response.ok) throw new Error('Flashcard request failed');
+      const data = await response.json();
+      if (controller.signal.aborted || this.pending !== controller) throw new Error('Request canceled');
+      if (!Array.isArray(data.due_cards) || data.due_cards.some(card =>
+        !Number.isInteger(card?.id) || typeof card.front !== 'string' || typeof card.back_answer !== 'string') ||
+          ![data.total_cards, data.due_count, data.mastered_count].every(Number.isInteger)) {
+        throw new Error('Invalid deck');
+      }
+      this.isFlipped = action === 'reload' && this.isFlipped && this.card?.id === data.due_cards[0]?.id;
+      this.deck = data;
+
+      if (action === 'initial' && !data.total_cards) {
+        this.pending = null;
+        return this.refresh('generate');
+      }
+      if (action === 'review') {
+        this.reviewedInSession++;
+        message = 'Avaliação salva.';
+      } else if (action === 'generate') {
+        message = data.created_count > 0
+          ? data.created_count === 1 ? '1 novo cartão criado.' : `${data.created_count} novos cartões criados.`
+          : 'Nenhum cartão novo encontrado no histórico.';
+      }
+    } catch {
+      // A failed POST may already have been stored. Read the latest queue before another rating.
+      this.error = action === 'review' ? 'Não foi possível confirmar a avaliação. Atualize a fila para continuar.'
+        : action === 'generate' ? 'Não foi possível confirmar a criação de cartões.'
+        : 'Não foi possível carregar os cartões. Verifique sua conexão.';
+    } finally {
+      clearTimeout(timeout);
+      if (this.pending === controller) {
+        this.pending = null;
+        generate.disabled = Boolean(this.error);
+        deckEl.removeAttribute('aria-busy');
+        status.classList.toggle('is-error', Boolean(this.error));
+        status.textContent = this.error || message;
+        this.renderDeck();
+      }
+    }
+  }
+
+  flipCard() {
+    if (this.pending || this.error || !this.card) return;
+    this.stopSpeech();
+    this.isFlipped = !this.isFlipped;
+    this.renderDeck();
+  }
+
+  stopSpeech() {
+    if (this.utterance) {
+      this.utterance = null;
+      window.speechSynthesis.cancel();
+    }
+  }
+
+  speakAnswer() {
+    this.stopSpeech();
+    const utterance = new SpeechSynthesisUtterance(this.card.back_answer);
+    this.utterance = utterance;
+    utterance.lang = 'en-US';
+    utterance.rate = 0.95;
+    utterance.onend = utterance.onerror = event => {
+      if (this.utterance !== utterance) return;
+      this.utterance = null;
+      if (event.type === 'error') this.querySelector('.fc-status').textContent = 'Áudio indisponível neste dispositivo.';
+    };
+    window.speechSynthesis.speak(utterance);
+  }
+
+  renderDeck() {
+    const deckEl = this.querySelector('#fc-deck');
+    if (this.deck) {
+      const { due_count, total_cards, mastered_count } = this.deck;
+      this.querySelector('.fc-stats').innerHTML = `
+        <strong>${due_count} para revisar</strong>
+        <span>Nesta sessão <strong>${this.reviewedInSession}</strong></span>
+        <span>Dominados <strong>${mastered_count}</strong></span>
+        <span>Total <strong>${total_cards}</strong></span>
+      `;
+    }
+    if (this.error) {
+      deckEl.innerHTML = '<button id="fc-reload" class="btn-secondary">Atualizar fila</button>';
+      const retry = deckEl.querySelector('#fc-reload');
+      retry.onclick = () => this.refresh('reload');
+      retry.focus();
+      return;
+    }
+    const card = this.card;
+    if (!card) {
+      const next = Date.parse(this.deck.next_review_at);
+      const date = Number.isFinite(next)
+        ? new Date(next).toLocaleString('pt-BR', { dateStyle: 'medium', timeStyle: 'short' }) : '';
+      deckEl.innerHTML = `
+        <div class="fc-empty glass-panel">
+          <h2 tabindex="-1">${this.deck.total_cards ? 'Tudo revisado por enquanto' : 'Seu primeiro cartão'}</h2>
+          <p>${date ? `Próxima revisão em ${date}.`
+            : 'Conclua uma aula de conversação para praticar as correções aqui.'}</p>
+          <button id="fc-reload" class="btn-secondary">Atualizar fila</button>
+        </div>
+      `;
+      deckEl.querySelector('#fc-reload').onclick = () => this.refresh('reload');
+      deckEl.querySelector('h2').focus();
+      // "Again" can be due in a minute. Wake the queue once without polling.
+      const delay = next - Date.now();
+      if (delay > 0 && delay <= 3600000) {
+        this.reloadTimer = setTimeout(() => this.refresh('reload'), delay + 500);
+      }
+      return;
+    }
+    const canListen = this.isFlipped && window.speechSynthesis && window.SpeechSynthesisUtterance;
+    const topic = [card.category, card.weak_area].filter(Boolean).join(' · ');
+    deckEl.innerHTML = `
+      <article class="fc-card glass-panel">
+        <div class="fc-row">
+          <span class="fc-tag">${this.isFlipped ? 'Resposta natural' : escapeHtml(topic || 'Prática')}</span>
+          ${canListen ? '<button id="speak-answer-btn" class="btn-secondary">Ouvir resposta</button>'
+            : `<span>${!card.last_reviewed_at ? 'Cartão novo' :
+              `Repetições: ${escapeHtml(card.repetitions)} · Intervalo: ${formatInterval(card.interval_days * 86400 || 60)}`}</span>`}
+        </div>
+        <div class="fc-copy" id="fc-copy">
+          ${this.isFlipped ? `
+            <p class="fc-phrase" lang="en">${escapeHtml(card.back_answer)}</p>
+            ${card.back_explanation ? `<p>${escapeHtml(card.back_explanation)}</p>` : ''}
+          ` : `
+            <p>Tente responder em voz alta</p>
+            <p class="fc-phrase">${escapeHtml(card.front)}</p>
+          `}
+        </div>
+        <button id="flip-btn" class="${this.isFlipped ? 'btn-secondary' : 'btn-primary'}" aria-describedby="fc-copy">
+          <kbd class="fc-hint" aria-hidden="true">Espaço</kbd>
+          ${this.isFlipped ? 'Ver pergunta' : 'Mostrar resposta'}
+        </button>
+      </article>
+      ${this.isFlipped ? `
+        <fieldset class="fc-rating">
+          <legend>Como foi lembrar a resposta?</legend>
+          <div id="rating-bar" class="fc-grid">
+            ${ratings.map(([key, label], i) => {
+              const interval = formatInterval(card.review_intervals?.[key]);
+              return `<button class="rate-btn rate-${key}" data-rating="${key}" aria-keyshortcuts="${i + 1}">
+                <span><kbd aria-hidden="true">${i + 1}</kbd> ${label}</span>
+                ${interval ? `<small>Em ${interval}</small>` : ''}
+              </button>`;
+            }).join('')}
+          </div>
+        </fieldset>
+      ` : ''}
+    `;
+    const listen = deckEl.querySelector('#speak-answer-btn');
+    if (listen) listen.onclick = () => this.speakAnswer();
+    deckEl.querySelectorAll('.rate-btn').forEach(btn => {
+      btn.onclick = () => this.refresh('review', btn.dataset.rating);
     });
+    const flip = deckEl.querySelector('#flip-btn');
+    flip.onclick = () => this.flipCard();
+    flip.focus();
   }
 }
 

@@ -1,201 +1,158 @@
-import './view-splash.js';
 import './view-missions.js';
 import './view-chat.js';
 import './view-summary.js';
 import './view-flashcards.js';
+import { icon } from '../lib/icons.js';
+import { initialPreferences, languageCode, languageOptions, readSetting, saveSetting } from '../lib/preferences.js';
+
+const sections = {
+  missions: ['book', 'Aulas'],
+  flashcards: ['cards', 'Flashcards'],
+  history: ['history', 'Histórico'],
+};
+const themes = { dark: 'escuro', light: 'claro', system: 'do sistema' };
 
 class AppRoot extends HTMLElement {
-    constructor() {
-        super();
-        this.state = {
-            view: 'splash', // splash, missions, chat, summary
-            selectedMission: null,
-            selectedLanguage: null,
-            selectedFromLanguage: null,
-            selectedMode: 'preply_tutor',
-            sessionResult: null
-        };
+  preferences = initialPreferences();
+  theme = readSetting('theme', 'dark');
+  mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+
+  connectedCallback() {
+    this.listeners = new AbortController();
+    const { signal } = this.listeners;
+    this.innerHTML = `
+      <header class="site-header">
+        <div class="header-inner">
+          <button id="brand-home" aria-label="FluentAI, voltar às aulas">
+            <img src="/fluent.svg" alt="" width="35" height="35">
+            <span>Fluent<span>AI</span></span>
+          </button>
+          <nav aria-label="Principal">
+            ${Object.entries(sections).map(([view, [symbol, label]]) =>
+              `<button data-page="${view}">${icon(symbol, 18)}${label}</button>`).join('')}
+          </nav>
+          <div class="header-tools">
+            <button id="preferences" aria-haspopup="dialog" title="Idiomas da aula"></button>
+            <button id="theme-toggle" class="icon-button"></button>
+          </div>
+        </div>
+      </header>
+      <dialog aria-labelledby="preferences-title" class="language-dialog">
+        <form method="dialog">
+          <div class="section-heading">
+            <h2 id="preferences-title">Idiomas da aula</h2>
+            <button value="cancel" class="icon-button" aria-label="Fechar" type="button">${icon('close')}</button>
+          </div>
+          <label>Eu falo<select id="from-lang">${languageOptions}</select></label>
+          <label>Idioma da imersão<select id="to-lang">${languageOptions}</select></label>
+          <p>O modo Tutor, a trilha e os flashcards são de inglês. A escolha do idioma de prática vale para a conversa no modo Imersão.</p>
+          <button value="save" class="btn-primary">Salvar preferências</button>
+        </form>
+      </dialog>
+      <main tabindex="-1"></main>
+    `;
+
+    this.main = this.querySelector('main');
+    this.prefsButton = this.querySelector('#preferences');
+    const dialog = this.querySelector('dialog');
+    const from = dialog.querySelector('#from-lang');
+    const to = dialog.querySelector('#to-lang');
+    this.prefsButton.onclick = () => {
+      from.value = this.preferences.fromLanguage;
+      to.value = this.preferences.language;
+      dialog.returnValue = '';
+      dialog.showModal();
+    };
+    dialog.querySelector('[value=cancel]').onclick = () => dialog.close('cancel');
+    dialog.onclose = () => {
+      if (dialog.returnValue !== 'save') return;
+      this.preferences.fromLanguage = from.value;
+      this.preferences.language = to.value;
+      saveSetting('immergo_language', to.value);
+      saveSetting('immergo_from_language', from.value);
+      this.showLanguages();
+    };
+    this.showLanguages();
+    if (!Object.hasOwn(themes, this.theme)) this.theme = 'dark';
+    this.mediaQuery.addEventListener('change', () => this.applyTheme(), { signal });
+    this.querySelector('#theme-toggle').onclick = () => {
+      const names = Object.keys(themes);
+      this.theme = names[(names.indexOf(this.theme) + 1) % names.length];
+      saveSetting('theme', this.theme);
+      this.applyTheme();
+    };
+    this.applyTheme();
+
+    this.querySelector('#brand-home').onclick = () => this.openSection('missions');
+    for (const button of this.querySelectorAll('[data-page]')) {
+      button.onclick = () => this.openSection(button.dataset.page);
     }
+    this.addEventListener('navigate', event => this.navigate(event.detail), { signal });
+    this.navigate({ view: 'missions' });
+  }
 
-    connectedCallback() {
-        this.innerHTML = '';
+  disconnectedCallback() {
+    this.listeners.abort();
+  }
 
-        this.themes = ['dark', 'light', 'system'];
-        this.currentTheme = localStorage.getItem('theme') || 'dark';
+  showLanguages() {
+    const from = languageCode(this.preferences.fromLanguage);
+    const to = languageCode(this.preferences.language);
+    this.prefsButton.innerHTML = `${icon('globe', 17)}${from} ${icon('right', 14)} ${to} ${icon('down', 15)}`;
+    this.prefsButton.setAttribute('aria-label', `Idiomas da aula, de ${from} para ${to}`);
+  }
 
-        this.mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-        this.mediaQuery.addEventListener('change', () => {
-            if (this.currentTheme === 'system') {
-                this.applyTheme('system');
-            }
-        });
+  applyTheme() {
+    const light = this.theme === 'system' ? !this.mediaQuery.matches : this.theme === 'light';
+    document.body.classList.toggle('light-mode', light);
+    const button = this.querySelector('#theme-toggle');
+    button.innerHTML = icon(this.theme === 'system' ? 'system' : light ? 'moon' : 'sun');
+    button.title = `Mudar tema (atual ${themes[this.theme]})`;
+    button.setAttribute('aria-label', button.title);
+  }
 
-        this.applyTheme(this.currentTheme);
-
-        // Compact Top Header
-        const header = document.createElement('header');
-        header.style.cssText = `
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 12px 24px;
-            max-width: 1120px;
-            margin: 0 auto;
-            width: 100%;
-        `;
-
-        header.innerHTML = `
-            <button id="brand-home" aria-label="Go to Dashboard" style="
-                background: transparent;
-                color: var(--color-text-main);
-                display: flex;
-                align-items: center;
-                gap: 8px;
-                font-weight: 800;
-                font-size: 1rem;
-                padding: 4px 8px;
-                border-radius: var(--radius-sm);
-            ">
-                <span style="
-                    display: inline-flex;
-                    align-items: center;
-                    justify-content: center;
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 8px;
-                    background: var(--color-accent-primary);
-                    color: #ffffff;
-                    font-size: 0.9rem;
-                ">F</span>
-                <span>FluentAI</span>
-                <span style="font-size: 0.72rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: var(--color-surface-elevated); color: var(--color-accent-secondary); border: var(--glass-border);">1-on-1 Tutor</span>
-            </button>
-
-            <button id="theme-toggle" aria-label="Toggle Theme" style="
-                background: var(--color-surface);
-                color: var(--color-text-main);
-                border: var(--glass-border);
-                border-radius: 50%;
-                width: 38px;
-                height: 38px;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                cursor: pointer;
-                font-size: 1.1rem;
-            ">
-                <span class="theme-icon"></span>
-            </button>
-        `;
-
-        this.appendChild(header);
-
-        header.querySelector('#brand-home').addEventListener('click', () => {
-            if (this.state.view !== 'splash' && this.state.view !== 'missions') {
-                this.state.view = 'missions';
-                this.render();
-            }
-        });
-
-        const themeBtn = header.querySelector('#theme-toggle');
-        themeBtn.onclick = () => this.cycleTheme();
-        this.themeBtn = themeBtn;
-        this.updateThemeBtnIcon();
-
-        this.viewContainer = document.createElement('div');
-        this.viewContainer.style.width = '100%';
-        this.appendChild(this.viewContainer);
-
-        this.render();
-
-        this.addEventListener('navigate', (e) => {
-            this.state.view = e.detail.view;
-            if (e.detail.mission) this.state.selectedMission = e.detail.mission;
-            if (e.detail.language) this.state.selectedLanguage = e.detail.language;
-            if (e.detail.fromLanguage) this.state.selectedFromLanguage = e.detail.fromLanguage;
-            if (e.detail.mode) this.state.selectedMode = e.detail.mode;
-            if (e.detail.result) this.state.sessionResult = e.detail.result;
-            window.scrollTo({ top: 0, behavior: 'instant' });
-            this.render();
-        });
+  openSection(view) {
+    if (this.view === view) {
+      window.scrollTo(0, 0);
+      return;
     }
+    if (this.main.firstElementChild?.requestLeave?.() === false) return;
+    this.navigate({ view });
+  }
 
-    applyTheme(theme) {
-        if (theme === 'system') {
-            const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-            this.setLightMode(!prefersDark);
-        } else {
-            this.setLightMode(theme === 'light');
-        }
+  navigate({ view, mission, result, mode, language, fromLanguage }) {
+    const previous = this.view;
+    const elementName = {
+      chat: 'view-chat', summary: 'view-summary', flashcards: 'view-flashcards',
+      missions: 'view-missions', history: 'view-missions',
+    }[view];
+    if (!elementName) return;
+    const page = document.createElement(elementName);
+    this.view = view;
+    this.dataset.view = view;
+    this.prefsButton.hidden = view === 'chat';
+    if (view === 'chat') {
+      page.mode = mode || this.preferences.mode;
+      page.language = page.mode === 'immergo_immersive' ? language || this.preferences.language : '🇬🇧 English';
+      page.fromLanguage = fromLanguage || this.preferences.fromLanguage;
+      page.mission = mission;
+    } else if (view === 'summary') {
+      page.result = result;
+    } else {
+      page.preferences = this.preferences;
+      page.section = view;
     }
-
-    setLightMode(isLight) {
-        if (isLight) {
-            document.body.classList.add('light-mode');
-        } else {
-            document.body.classList.remove('light-mode');
-        }
+    for (const button of this.querySelectorAll('[data-page]')) {
+      const active = button.dataset.page === (result?.fromHistory ? 'history' : view);
+      if (active) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
     }
-
-    cycleTheme() {
-        const modes = ['dark', 'light', 'system'];
-        const currentIdx = modes.indexOf(this.currentTheme);
-        const nextIdx = currentIdx === -1 ? 0 : (currentIdx + 1) % modes.length;
-
-        this.currentTheme = modes[nextIdx];
-        localStorage.setItem('theme', this.currentTheme);
-        this.applyTheme(this.currentTheme);
-        this.updateThemeBtnIcon();
-    }
-
-    updateThemeBtnIcon() {
-        if (!this.themeBtn) return;
-        const map = {
-            light: { icon: '☀️', title: 'Light Mode' },
-            dark: { icon: '🌙', title: 'Dark Mode' },
-            system: { icon: '💻', title: 'System Default' }
-        };
-        const cfg = map[this.currentTheme] || map.dark;
-        const iconSpan = this.themeBtn.querySelector('.theme-icon');
-        if (iconSpan) iconSpan.textContent = cfg.icon;
-        this.themeBtn.title = cfg.title;
-    }
-
-    render() {
-        if (!this.viewContainer) return;
-
-        this.viewContainer.innerHTML = '';
-        let currentView;
-
-        switch (this.state.view) {
-            case 'splash':
-                currentView = document.createElement('view-splash');
-                break;
-            case 'missions':
-            case 'mission-selector':
-                currentView = document.createElement('view-missions');
-                break;
-            case 'chat':
-                currentView = document.createElement('view-chat');
-                currentView.mission = this.state.selectedMission;
-                currentView.language = this.state.selectedLanguage;
-                currentView.fromLanguage = this.state.selectedFromLanguage;
-                currentView.mode = this.state.selectedMode;
-                break;
-            case 'summary':
-                currentView = document.createElement('view-summary');
-                currentView.result = this.state.sessionResult;
-                break;
-            case 'flashcards':
-                currentView = document.createElement('view-flashcards');
-                break;
-            default:
-                currentView = document.createElement('view-splash');
-        }
-
-        currentView.classList.add('fade-in');
-        this.viewContainer.appendChild(currentView);
-    }
+    document.title = `${sections[view]?.[1] ?? (view === 'chat' ? 'Sala de aula' : 'Feedback')} · FluentAI`;
+    page.classList.add('fade-in');
+    this.main.replaceChildren(page);
+    if (previous) this.main.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }
 }
 
 customElements.define('app-root', AppRoot);

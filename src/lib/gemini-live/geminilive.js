@@ -19,8 +19,8 @@
  * Based on multimodalLiveApi.ts - converted to JavaScript
  */
 
-// Response type constants
-// Response type constants
+const CONNECTION_TIMEOUT_MS = 20_000;
+
 export const MultimodalLiveResponseType = {
   TEXT: "TEXT",
   AUDIO: "AUDIO",
@@ -40,58 +40,41 @@ export class MultimodalLiveResponseMessage {
   constructor(data) {
     this.data = "";
     this.type = "";
-    this.endOfTurn = false;
+    const content = data?.serverContent;
+    this.endOfTurn = Boolean(content?.turnComplete);
 
-    console.log("raw message data: ", data);
-    this.endOfTurn = data?.serverContent?.turnComplete;
-
-    const parts = data?.serverContent?.modelTurn?.parts;
-
-    try {
-      if (data?.setupComplete) {
-        console.log("🏁 SETUP COMPLETE response", data);
-        this.type = MultimodalLiveResponseType.SETUP_COMPLETE;
-      } else if (data?.serverContent?.turnComplete) {
-        console.log("🏁 TURN COMPLETE response");
-        this.type = MultimodalLiveResponseType.TURN_COMPLETE;
-      } else if (data?.serverContent?.interrupted) {
-        console.log("🗣️ INTERRUPTED response");
-        this.type = MultimodalLiveResponseType.INTERRUPTED;
-      } else if (data?.serverContent?.inputTranscription) {
-        console.log(
-          "📝 INPUT TRANSCRIPTION:",
-          data.serverContent.inputTranscription
-        );
-        this.type = MultimodalLiveResponseType.INPUT_TRANSCRIPTION;
-        this.data = {
-          text: data.serverContent.inputTranscription.text || "",
-          finished: data.serverContent.inputTranscription.finished || false,
-        };
-      } else if (data?.serverContent?.outputTranscription) {
-        console.log(
-          "📝 OUTPUT TRANSCRIPTION:",
-          data.serverContent.outputTranscription
-        );
-        this.type = MultimodalLiveResponseType.OUTPUT_TRANSCRIPTION;
-        this.data = {
-          text: data.serverContent.outputTranscription.text || "",
-          finished: data.serverContent.outputTranscription.finished || false,
-        };
-      } else if (data?.toolCall) {
-        console.log("🎯 🛠️ TOOL CALL response", data?.toolCall);
-        this.type = MultimodalLiveResponseType.TOOL_CALL;
-        this.data = data?.toolCall;
-      } else if (parts?.length && parts[0].text) {
-        console.log("💬 TEXT response", parts[0].text);
-        this.data = parts[0].text;
-        this.type = MultimodalLiveResponseType.TEXT;
-      } else if (parts?.length && parts[0].inlineData) {
-        console.log("🔊 AUDIO response");
-        this.data = parts[0].inlineData.data;
-        this.type = MultimodalLiveResponseType.AUDIO;
-      }
-    } catch {
-      console.log("⚠️ Error parsing response data: ", data);
+    const firstPart = content?.modelTurn?.parts?.[0];
+    if (data instanceof ArrayBuffer) {
+      this.type = MultimodalLiveResponseType.AUDIO;
+      this.data = data;
+    } else if (data?.type === "error" || data?.error) {
+      this.type = MultimodalLiveResponseType.ERROR;
+    } else if (data?.setupComplete === true) {
+      this.type = MultimodalLiveResponseType.SETUP_COMPLETE;
+    } else if (content?.interrupted) {
+      this.type = MultimodalLiveResponseType.INTERRUPTED;
+    } else if (content?.turnComplete) {
+      this.type = MultimodalLiveResponseType.TURN_COMPLETE;
+    } else if (content?.inputTranscription || content?.outputTranscription) {
+      const chunk = content.inputTranscription || content.outputTranscription;
+      this.type = content.inputTranscription
+        ? MultimodalLiveResponseType.INPUT_TRANSCRIPTION
+        : MultimodalLiveResponseType.OUTPUT_TRANSCRIPTION;
+      this.data = {
+        text: typeof chunk.text === "string" ? chunk.text : "",
+        finished: Boolean(chunk.finished),
+      };
+    } else if (Array.isArray(data?.toolCall?.functionCalls)) {
+      this.type = MultimodalLiveResponseType.TOOL_CALL;
+      this.data = {
+        functionCalls: data.toolCall.functionCalls.filter(call => typeof call?.name === "string"),
+      };
+    } else if (firstPart?.text) {
+      this.type = MultimodalLiveResponseType.TEXT;
+      this.data = firstPart.text;
+    } else if (firstPart?.inlineData) {
+      this.type = MultimodalLiveResponseType.AUDIO;
+      this.data = firstPart.inlineData.data;
     }
   }
 }
@@ -107,27 +90,18 @@ export class FunctionCallDefinition {
     this.requiredParameters = requiredParameters;
   }
 
-  functionToCall(parameters) {
-    console.log("▶️Default function call");
-  }
+  functionToCall() {}
 
   getDefinition() {
-    const definition = {
+    return {
       name: this.name,
       description: this.description,
       parameters: { required: this.requiredParameters, ...this.parameters },
     };
-    console.log("created FunctionDefinition: ", definition);
-    return definition;
   }
 
   runFunction(parameters) {
-    console.log(
-      `⚡ Running ${this.name} function with parameters: ${JSON.stringify(
-        parameters
-      )}`
-    );
-    this.functionToCall(parameters);
+    return this.functionToCall(parameters);
   }
 }
 
@@ -146,8 +120,7 @@ export class GeminiLiveAPI {
     this.inputAudioTranscription = false;
     this.outputAudioTranscription = false;
     this.enableFunctionCalls = false;
-    this.functions = [];
-    this.functionsMap = {};
+    this.functionsMap = new Map();
     this.previousImage = null;
     this.totalBytesSent = 0;
 
@@ -164,37 +137,19 @@ export class GeminiLiveAPI {
     this.webSocket = null;
     this.lastSetupMessage = null; // Store the last setup message
 
-    // Default callbacks
-    this.onReceiveResponse = (message) => {
-      console.log("Default message received callback", message);
-    };
-
-    this.onConnectionStarted = () => {
-      console.log("Default onConnectionStarted");
-    };
-
-    this.onErrorMessage = (message) => {
-      console.error("❌ [GeminiLiveAPI] Error:", message);
-      alert(message);
-      this.connected = false;
-    };
-
-    this.onOpen = () => { };
-    this.onClose = () => { };
-    this.onError = () => { };
-
-    console.log("Created Gemini Live API object: ", this);
+    this._pending = null;
+    this.onReceiveResponse = () => {};
+    this.onConnectionStarted = () => {};
+    this.onOpen = () => {};
+    this.onClose = () => {};
+    this.onError = () => {};
   }
 
-
-
   setSystemInstructions(newSystemInstructions) {
-    console.log("setting system instructions: ", newSystemInstructions);
     this.systemInstructions = newSystemInstructions;
   }
 
   setGoogleGrounding(newGoogleGrounding) {
-    console.log("setting google grounding: ", newGoogleGrounding);
     this.googleGrounding = newGoogleGrounding;
   }
 
@@ -203,149 +158,162 @@ export class GeminiLiveAPI {
   }
 
   setVoice(voiceName) {
-    console.log("setting voice: ", voiceName);
     this.voiceName = voiceName;
   }
 
   setProactivity(proactivity) {
-    console.log("setting proactivity: ", proactivity);
     this.proactivity = proactivity;
   }
 
   setInputAudioTranscription(enabled) {
-    console.log("setting input audio transcription: ", enabled);
     this.inputAudioTranscription = enabled;
   }
 
   setOutputAudioTranscription(enabled) {
-    console.log("setting output audio transcription: ", enabled);
     this.outputAudioTranscription = enabled;
   }
 
   setEnableFunctionCalls(enabled) {
-    console.log("setting enable function calls: ", enabled);
     this.enableFunctionCalls = enabled;
   }
 
   addFunction(newFunction) {
-    this.functions.push(newFunction);
-    this.functionsMap[newFunction.name] = newFunction;
-    console.log("added function: ", newFunction);
+    this.functionsMap.set(newFunction.name, newFunction);
   }
 
   callFunction(functionName, parameters) {
-    const functionToCall = this.functionsMap[functionName];
-    functionToCall.runFunction(parameters);
+    const tool = this.functionsMap.get(functionName);
+    if (!tool || !parameters || typeof parameters !== "object" || Array.isArray(parameters)) {
+      return false;
+    }
+    return tool.runFunction(parameters);
   }
 
-  async connect(token) {
+  async connect(token, sessionId = null) {
+    this.disconnect();
+    const controller = new AbortController();
+    this._pending = controller;
+    const { signal } = controller;
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException("Live setup timed out", "TimeoutError"));
+    }, CONNECTION_TIMEOUT_MS);
+
     try {
-      // 1. Authenticate
       const response = await fetch("/api/auth", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ recaptcha_token: token }),
+        signal,
       });
-
       if (!response.ok) {
         const error = new Error("Authentication failed");
         error.status = response.status;
         throw error;
       }
 
-      const data = await response.json();
-      const sessionToken = data.session_token;
-
-      // 2. Connect WebSocket
+      const { session_token: sessionToken } = await response.json();
+      signal.throwIfAborted();
+      if (typeof sessionToken !== "string" || !sessionToken) {
+        throw new Error("No session token");
+      }
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${protocol}//${window.location.host}/ws?token=${sessionToken}`;
-
-      this.setupWebSocketToService(wsUrl);
+      const sessionParam = sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : "";
+      const url = `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(sessionToken)}${sessionParam}`;
+      await this.setupWebSocketToService(url, signal);
+      signal.throwIfAborted();
     } catch (error) {
-      console.error("Connection error:", error);
-      // Re-throw to allow caller to handle UI (e.g. 429 modal)
-      // Only call onErrorMessage for non-connection errors if needed, but here we expect caller to handle.
+      // An earlier attempt must never close a replacement connection.
+      if (this._pending === controller) this.disconnect();
       throw error;
+    } finally {
+      clearTimeout(timer);
+      if (this._pending === controller) this._pending = null;
     }
   }
 
   disconnect() {
-    if (this.webSocket) {
-      this.webSocket.close();
-      this.connected = false;
+    this._pending?.abort();
+    this._pending = null;
+    this.connected = false;
+    this.lastSetupMessage = null;
+    const socket = this.webSocket;
+    this.webSocket = null;
+    if (socket) {
+      socket.onopen = socket.onclose = socket.onerror = socket.onmessage = null;
+      if (socket.readyState < WebSocket.CLOSING) socket.close();
     }
+  }
+
+  setupWebSocketToService(url, signal) {
+    return new Promise((resolve, reject) => {
+      const socket = new WebSocket(url);
+      this.webSocket = socket;
+      socket.binaryType = "arraybuffer";
+      const cancel = () => reject(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+
+      // Failures during setup reject connect(). After setup they notify the
+      // active lesson exactly once, even when an error is followed by close.
+      const fail = (error, closeEvent) => {
+        if (signal.aborted || this.webSocket !== socket) return;
+        if (!this.connected) {
+          reject(error);
+          return;
+        }
+        this.disconnect();
+        if (closeEvent) this.onClose(closeEvent);
+        else this.onError(error);
+      };
+
+      socket.onclose = event => fail(new Error("Live connection closed"), event);
+      socket.onerror = () => fail(new Error("Live connection failed"));
+      socket.onopen = event => {
+        if (signal.aborted || this.webSocket !== socket) return;
+        try {
+          this.sendInitialSetupMessages();
+          this.onConnectionStarted();
+          this.onOpen(event);
+        } catch (error) {
+          fail(error);
+        }
+      };
+
+      socket.onmessage = event => {
+        if (signal.aborted || this.webSocket !== socket) return;
+        let message;
+        try {
+          const data = event.data instanceof ArrayBuffer ? event.data : JSON.parse(event.data);
+          message = new MultimodalLiveResponseMessage(data);
+        } catch {
+          fail(new Error("Invalid Live message"));
+          return;
+        }
+        if (message.type === MultimodalLiveResponseType.ERROR) {
+          fail(new Error("Live session unavailable"));
+          return;
+        }
+        if (message.type === MultimodalLiveResponseType.SETUP_COMPLETE) {
+          if (this.connected) return;
+          signal.removeEventListener("abort", cancel);
+          this.connected = true;
+          this.totalBytesSent = 0;
+          resolve();
+        }
+        if (this.connected && message.type) this.onReceiveResponse(message);
+      };
+    });
   }
 
   sendMessage(message) {
-    console.log("🟩 Sending message: ", message);
-    if (this.webSocket && this.webSocket.readyState === WebSocket.OPEN) {
-      this.webSocket.send(JSON.stringify(message));
+    if (this.webSocket?.readyState !== WebSocket.OPEN || (!this.connected && !message.setup)) {
+      return false;
     }
-  }
-
-  onReceiveMessage(messageEvent) {
-    console.log("Message received: ", messageEvent);
-
-    // Handle binary audio data
-    if (messageEvent.data instanceof ArrayBuffer) {
-      const message = new MultimodalLiveResponseMessage({
-        serverContent: {
-          modelTurn: {
-            parts: [{ inlineData: { data: messageEvent.data } }],
-          },
-        },
-      });
-      // Manually set type to AUDIO since the constructor expects JSON structure
-      message.type = MultimodalLiveResponseType.AUDIO;
-      message.data = messageEvent.data;
-      this.onReceiveResponse(message);
-      return;
-    }
-
-    const messageData = JSON.parse(messageEvent.data);
-    const message = new MultimodalLiveResponseMessage(messageData);
-    this.onReceiveResponse(message);
-  }
-
-  setupWebSocketToService(url) {
-    console.log("connecting: ", url);
-
-    this.webSocket = new WebSocket(url);
-    this.webSocket.binaryType = "arraybuffer";
-
-    this.webSocket.onclose = (event) => {
-      console.log("websocket closed: ", event);
-      this.connected = false;
-      if (this.onClose) this.onClose(event);
-    };
-
-    this.webSocket.onerror = (event) => {
-      console.log("websocket error: ", event);
-      this.connected = false;
-      if (this.onError) this.onError(event);
-    };
-
-    this.webSocket.onopen = (event) => {
-      console.log("websocket open: ", event);
-      this.connected = true;
-      this.totalBytesSent = 0;
-      this.sendInitialSetupMessages();
-      this.onConnectionStarted();
-      if (this.onOpen) this.onOpen(event);
-    };
-
-    this.webSocket.onmessage = this.onReceiveMessage.bind(this);
+    this.webSocket.send(JSON.stringify(message));
+    return true;
   }
 
   getFunctionDefinitions() {
-    console.log("🛠️ getFunctionDefinitions called");
-    const tools = [];
-
-    for (let index = 0; index < this.functions.length; index++) {
-      const func = this.functions[index];
-      tools.push(func.getDefinition());
-    }
-    return tools;
+    return Array.from(this.functionsMap.values(), tool => tool.getDefinition());
   }
 
   sendInitialSetupMessages() {
@@ -353,7 +321,6 @@ export class GeminiLiveAPI {
 
     const sessionSetupMessage = {
       setup: {
-
         generation_config: {
           response_modalities: this.responseModalities,
           temperature: this.temperature,
@@ -386,9 +353,6 @@ export class GeminiLiveAPI {
     if (this.googleGrounding) {
       sessionSetupMessage.setup.tools.google_search = {};
       // Currently can't have both Google Search with custom tools.
-      console.log(
-        "Google Grounding enabled, removing custom function calls if any."
-      );
       delete sessionSetupMessage.setup.tools.function_declarations;
     }
 
@@ -400,7 +364,6 @@ export class GeminiLiveAPI {
     // Store the setup message for later access
     this.lastSetupMessage = sessionSetupMessage;
 
-    console.log("sessionSetupMessage: ", sessionSetupMessage);
     this.sendMessage(sessionSetupMessage);
   }
 
@@ -426,7 +389,6 @@ export class GeminiLiveAPI {
         response: response,
       },
     };
-    console.log("🔧 Sending tool response:", message);
     this.sendMessage(message);
   }
 
@@ -441,8 +403,7 @@ export class GeminiLiveAPI {
         ],
       },
     };
-    this.sendMessage(message);
-    this.addToBytesSent(data);
+    if (this.sendMessage(message)) this.addToBytesSent(data);
   }
 
   addToBytesSent(data) {
@@ -457,7 +418,7 @@ export class GeminiLiveAPI {
 
   sendAudioMessage(pcmData) {
     // Send binary audio data directly
-    if (this.webSocket && this.webSocket.readyState === WebSocket.OPEN) {
+    if (this.connected && this.webSocket?.readyState === WebSocket.OPEN) {
       this.webSocket.send(pcmData);
       this.totalBytesSent += pcmData.byteLength;
     }
@@ -467,5 +428,3 @@ export class GeminiLiveAPI {
     this.sendRealtimeInputMessage(base64Image, mime_type);
   }
 }
-
-console.log("loaded geminiLiveApi.js");

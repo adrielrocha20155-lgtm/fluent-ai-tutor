@@ -41,10 +41,6 @@ cleanup() {
             kill -KILL $pids 2>/dev/null
         fi
     fi
-    
-    # extra safety: try to kill the uvicorn process found by port if it still exists
-    lsof -ti:8000 | xargs kill -9 2>/dev/null
-    
     exit
 }
 
@@ -71,11 +67,10 @@ export DEV_MODE=true
 
 echo "🚀 Starting Backend (Uvicorn) on port 8000..."
 # Start Uvicorn in the background
-# Start Uvicorn in the background
 if [ -f "venv/bin/python" ]; then
-    venv/bin/python -m uvicorn server.main:app --host 0.0.0.0 --port 8000 --reload &
+    venv/bin/python -m uvicorn server.main:app --host 127.0.0.1 --port 8000 --reload &
 else
-    python3 -m uvicorn server.main:app --host 0.0.0.0 --port 8000 --reload &
+    python3 -m uvicorn server.main:app --host 127.0.0.1 --port 8000 --reload &
 fi
 BACKEND_PID=$!
 
