@@ -1,7 +1,7 @@
 services:
-  fluent-ai-tutor:
+  fluentia:
     build: .
-    container_name: fluent-ai-tutor
+    container_name: fluentia
     restart: unless-stopped
     ports:
       - "127.0.0.1:8090:8080"

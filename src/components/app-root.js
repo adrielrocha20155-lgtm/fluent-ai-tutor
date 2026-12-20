@@ -23,9 +23,9 @@ class AppRoot extends HTMLElement {
     this.innerHTML = `
       <header class="site-header">
         <div class="header-inner">
-          <button id="brand-home" aria-label="FluentAI, voltar às aulas">
+          <button id="brand-home" aria-label="FluentIA, voltar às aulas">
             <img src="/fluent.svg" alt="" width="35" height="35">
-            <span>Fluent<span>AI</span></span>
+            <span>Fluent<span>IA</span></span>
           </button>
           <nav aria-label="Principal">
             ${Object.entries(sections).map(([view, [symbol, label]]) =>
@@ -147,7 +147,7 @@ class AppRoot extends HTMLElement {
       if (active) button.setAttribute('aria-current', 'page');
       else button.removeAttribute('aria-current');
     }
-    document.title = `${sections[view]?.[1] ?? (view === 'chat' ? 'Sala de aula' : 'Feedback')} · FluentAI`;
+    document.title = `${sections[view]?.[1] ?? (view === 'chat' ? 'Sala de aula' : 'Feedback')} · FluentIA`;
     page.classList.add('fade-in');
     this.main.replaceChildren(page);
     if (previous) this.main.focus({ preventScroll: true });
