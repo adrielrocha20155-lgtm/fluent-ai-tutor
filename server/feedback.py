@@ -7,10 +7,25 @@ from typing import Literal, TypeVar
 
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_validator
 
 logger = logging.getLogger(__name__)
 CefrLevel = Literal["A1", "A2", "B1", "B2", "C1", "C2"]
+
+
+def cefr_from_score(score_0_100: int) -> CefrLevel:
+    """Map numeric 0-100 proficiency score deterministically to CEFR band."""
+    if score_0_100 <= 16:
+        return "A1"
+    if score_0_100 <= 33:
+        return "A2"
+    if score_0_100 <= 50:
+        return "B1"
+    if score_0_100 <= 67:
+        return "B2"
+    if score_0_100 <= 84:
+        return "C1"
+    return "C2"
 
 
 class Correction(BaseModel):
@@ -30,6 +45,11 @@ class Evaluation(BaseModel):
     weak_areas: list[str]
     homework: str
     summary_note: str
+
+    @model_validator(mode="after")
+    def sync_cefr_with_score(self) -> "Evaluation":
+        self.estimated_cefr = cefr_from_score(self.cefr_score_0_100)
+        return self
 
 
 class Flashcard(BaseModel):
